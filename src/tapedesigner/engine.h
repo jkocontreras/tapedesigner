@@ -1,0 +1,1384 @@
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include "Utility/dsp.h"
+
+/*
+ * Tapedesigner's DSP engine, a granular tape delay. The design is in DISENO.md.
+ *
+ * Portable on purpose: it only depends on DaisySP's dsp.h, so the very same
+ * file runs in the firmware and in the desktop simulator (sim/tapedesigner). The
+ * engine owns no large memory, the caller hands it the tape buffers: SDRAM on
+ * the Daisy, plain static arrays on the desktop.
+ *
+ * It is a delay. One tape records the input plus the clean echo fed back
+ * (Sustain), without pause. The clean echo repeats at the delay time; the
+ * fragments chop those same repeats into short read heads, each with its own
+ * window, length, speed (pitch, tape style), stereo place and tape accident,
+ * all fixed when the fragment is born. Grano blends the two. Only the clean
+ * echo feeds back, so the repeats die away like a tape delay's and the loop
+ * can never grow by itself.
+ *
+ * Freeze stops the recording, so nothing on the tape degrades, and only then
+ * the fragments overlap without pause and the frozen tape becomes a pad.
+ */
+namespace tapedesigner {
+
+constexpr float kSampleRate = 48000.f;
+constexpr size_t kTapeLength = 30 * 48000;  // 30 s per channel, 11.5 MB
+constexpr int kMaxFragments = 24;
+constexpr float kPadOverlap = 3.f;  // frozen: fragments at once, at least
+constexpr float kOverlap = 2.f;     // otherwise: back to back, crossfaded
+constexpr int kPatternSteps = 16;
+constexpr int kNumAlgorithms = 8;
+constexpr int kMaxTriggers = 32;  // fragments from the keys, waiting to be born
+
+/** Everything in 0..1, the way the Carciofo reads its pots and CVs. */
+struct Params {
+  // Main layer, the delay.
+  float time = 0.6f;     // P1: first third micro, the rest tape delay
+  float sustain = 0.4f;  // P2: feedback, how long the repeats last
+  float tape = 0.3f;     // P3: healthy tape -> worn cassette -> old record
+  float mix = 0.6f;      // P4: equal power, 50/50 at 75 %
+  // Shift layer, the grains.
+  float fragments = 0.4f;  // length zone, from micro to phrase
+  float voices = 0.5f;     // octave pool, clean at noon
+  float error = 0.f;       // character, one at a time in fixed zones
+  float grano = 0.5f;      // clean echo <-> chopped echo
+  // CV2, the chaos of the character: Intensity in the plugin.
+  float chaos = 0.f;
+  bool freeze = false;
+  // Only in the plugin for now; the module gets its own, simpler version
+  // later, the hardware has no room for all of it.
+  float pitch = 0.f;     // every fragment, in semitones, on top of Voices
+  float explorer = 0.5f;  // Tape Explorer: where on the tape, 0.5 is as usual
+  float spread = 0.5f;    // how much the fragment lengths vary, 0 not at all
+  // How many fragments are born by themselves, with the grid: 1 as always,
+  // 0 none, so only the keys (Trigger) make them. In between, each birth on
+  // the grid happens with this chance.
+  float density = 1.f;
+  // The character pad: when on, the characters blend by how close (pad_x,
+  // pad_y) is to each one's point (kPadPoints), instead of Error's zones.
+  bool pad = false;
+  float pad_x = 0.5f, pad_y = 0.27f;  // on Clean
+};
+
+// Accidents a fragment can suffer.
+enum Accident : uint8_t {
+  kNone = 0,
+  kReverse,
+  kDrift,
+  kSpeed,
+  kDropout,
+  kJump,
+  kRepeat,
+  kLength,
+  kWow,  // the pitch undulates: slow wow, a fine flutter on top, a faint hiss
+  kDip,  // a soft drop in level, worn tape losing contact for a moment
+  kCut,  // an abrupt gap in the middle: creased tape, oxide gone
+  kNumAccidents
+};
+
+struct Algorithm {
+  const char* name;
+  float density;                  // share of steps with an accident
+  float weight[kNumAccidents];    // how likely each accident is
+};
+
+// The characters, ordered from clean to destroyed (the zones of Error).
+// Weights: -, rev, drift, speed, drop, jump, repeat, length, wow, dip, cut. On
+// their own they are subtle; CV2 brings the chaos. Until 2026-11-06 they were
+// Limpio, Gastada, Tartamudo, Tijera, Motor, Deriva, Espejo and Destruida.
+constexpr Algorithm kAlgorithms[kNumAlgorithms] = {
+    {"Clean", 0.f, {0, 0, 0, 0, 0, 0, 0, 0}},
+    {"Magnetic", 0.50f, {0, 0, 0, 0, 0, 0, 0, 0, 0.8f, 0.2f}},
+    {"Falted", 0.18f, {0, 0, 0, 0, 0, 0, 1.f, 0.25f}},
+    {"Cutted", 0.15f, {0, 0, 0, 0, 0, 0.8f, 0, 0.3f}},
+    {"Mechanic", 0.15f, {0, 0, 0, 1.f, 0, 0, 0, 0}},
+    {"Elastic", 0.12f, {0, 0, 1.f, 0, 0, 0, 0, 0}},
+    {"Twisted", 0.30f, {0, 1.f, 0, 0, 0, 0.25f, 0, 0}},
+    // A destroyed tape, not a crazy granular: no reverse, no x2 or repeats.
+    // Abrupt gaps first, then jumps, a deep wow and soft dips.
+    {"Degraded", 0.45f, {0, 0, 0, 0, 0, 1.f, 0, 0, 0.8f, 0.4f, 1.5f}},
+};
+constexpr int kClean = 0;
+constexpr int kDegraded = kNumAlgorithms - 1;
+
+/** Where each character sits on the plugin's pad, 0..1 from the top left:
+    six round the edges and two in the middle, Clean above and Degraded
+    below. The pad is kPadAspect times taller than wide. */
+struct PadPoint {
+  float x, y;
+};
+constexpr PadPoint kPadPoints[kNumAlgorithms] = {
+    {0.5f, 0.27f},   // Clean
+    {0.18f, 0.1f},   // Magnetic
+    {0.82f, 0.5f},   // Falted
+    {0.82f, 0.9f},   // Cutted
+    {0.18f, 0.5f},   // Mechanic
+    {0.18f, 0.9f},   // Elastic
+    {0.82f, 0.1f},   // Twisted
+    {0.5f, 0.73f},   // Degraded
+};
+constexpr float kPadAspect = 1.4f;
+
+/** How much of each character a point of the pad holds, adding up to 1. Like
+    a Kaoss Pad: the closer, the more; right on a point it is that character
+    alone, and halfway between two it is half and half. */
+inline void PadMix(float x, float y, float* mix) {
+  float total = 0.f;
+  for (int i = 0; i < kNumAlgorithms; i++) {
+    const float dx = x - kPadPoints[i].x;
+    const float dy = (y - kPadPoints[i].y) * kPadAspect;
+    const float d2 = dx * dx + dy * dy;
+    mix[i] = 1.f / (d2 * d2 + 1e-5f);
+    total += mix[i];
+  }
+  for (int i = 0; i < kNumAlgorithms; i++) mix[i] /= total;
+}
+
+constexpr float kDriftSemitones = 5.f;  // how far a drift can go, either way
+
+// Clock ratios for the tape part of Time, the same as Eco: /8 to x8.
+constexpr int kNumRatios = 11;
+constexpr float kRatios[kNumRatios] = {1.f / 8, 1.f / 4, 1.f / 3, 1.f / 2,
+                                       2.f / 3, 1.f,     2.f,     3.f,
+                                       4.f,     5.f,     8.f};
+constexpr const char* kRatioNames[kNumRatios] = {
+    "/8", "/4", "/3", "/2", "/1.5", "x1", "x2", "x3", "x4", "x5", "x8"};
+
+constexpr float kMicroSplit = 1.f / 3.f;  // Time: micro below, tape above
+constexpr float kLoopZone = 0.85f;  // Time: share of the tape part before loop
+
+/** Small and fast random numbers, the same on every platform. */
+class Random {
+ public:
+  void Seed(uint32_t seed) { state_ = seed ? seed : 0x9e3779b9u; }
+  uint32_t Next() {
+    state_ ^= state_ << 13;
+    state_ ^= state_ >> 17;
+    state_ ^= state_ << 5;
+    return state_;
+  }
+  /** 0 <= x < 1 */
+  float Uniform() { return (Next() >> 8) * (1.f / 16777216.f); }
+  /** -1 <= x < 1 */
+  float Bipolar() { return Uniform() * 2.f - 1.f; }
+
+ private:
+  uint32_t state_ = 0x9e3779b9u;
+};
+
+/** The tape: a stereo ring buffer addressed by absolute sample positions, so
+    a read head keeps its place on the tape while the recording moves on. */
+class Tape {
+ public:
+  void Init(float* left, float* right, size_t length) {
+    buffer_[0] = left;
+    buffer_[1] = right;
+    length_ = length;
+    for (size_t i = 0; i < length_; i++) left[i] = right[i] = 0.f;
+    written_ = 0;
+  }
+
+  void Write(float left, float right) {
+    const size_t i = static_cast<size_t>(written_ % length_);
+    buffer_[0][i] = left;
+    buffer_[1][i] = right;
+    written_++;
+  }
+
+  /** Samples recorded so far, the position of the record head. */
+  double head() const { return static_cast<double>(written_); }
+
+  /** The oldest position that can still be read. */
+  double oldest() const {
+    return written_ > length_ ? static_cast<double>(written_ - length_ + 4)
+                              : 0.0;
+  }
+
+  /** Recorded material available, in samples. */
+  double available() const { return head() - oldest(); }
+
+  float Read(int channel, double position) const {
+    const double hi = head() - 2.0;
+    if (position > hi) position = hi;
+    if (position < oldest()) position = oldest();
+    if (position < 0.0) position = 0.0;
+    const uint64_t a = static_cast<uint64_t>(position);
+    const float frac = static_cast<float>(position - static_cast<double>(a));
+    const float* buffer = buffer_[channel];
+    const float x0 = buffer[a % length_];
+    const float x1 = buffer[(a + 1) % length_];
+    return x0 + (x1 - x0) * frac;
+  }
+
+ private:
+  float* buffer_[2] = {nullptr, nullptr};
+  size_t length_ = 1;
+  uint64_t written_ = 0;
+};
+
+/** Delay time in samples. The first third of the pot is micro (1 to 50 ms,
+    always free), the rest is tape delay: 50 ms to 2.5 s free and then the
+    loop zone up to 10 s, or a ratio of the clock period when a clock runs. */
+inline float TimeSamples(float time, float sample_rate, float clock_period,
+                         int* ratio_index) {
+  *ratio_index = -1;
+  if (time < kMicroSplit) {
+    const float u = time / kMicroSplit;
+    return 0.001f * powf(50.f, u) * sample_rate;
+  }
+  const float u = (time - kMicroSplit) / (1.f - kMicroSplit);
+  if (clock_period > 0.f) {
+    int i = static_cast<int>(u * (kNumRatios - 1) + 0.5f);
+    if (i < 0) i = 0;
+    if (i > kNumRatios - 1) i = kNumRatios - 1;
+    *ratio_index = i;
+    return clock_period * kRatios[i];
+  }
+  // Free: 50 ms to 2.5 s over most of the travel; the last 15 % is the loop
+  // zone, 2.5 to 10 s, an ultra slow delay that, with Sustain and Tape up,
+  // wears away a little on every pass.
+  if (u <= kLoopZone) return 0.05f * powf(50.f, u / kLoopZone) * sample_rate;
+  return 2.5f * powf(4.f, (u - kLoopZone) / (1.f - kLoopZone)) * sample_rate;
+}
+
+/** Centre of the fragment length zone, in seconds. */
+inline float FragmentSeconds(float fragments, bool frozen = false) {
+  // Frozen, the shortest fragments are 10 ms (it was 40 ms until
+  // 2026-11-06): at the bottom they bubble like running water rather than
+  // blend into a cloud, and that is now in reach on purpose.
+  if (frozen) return 0.01f * powf(200.f, fragments);  // 10 ms to 2 s
+  return 0.005f * powf(400.f, fragments);             // 5 ms to 2 s
+}
+
+/** Spread of the zone around its centre, in octaves either way. Frozen and
+    short, the lengths vary less, so the cloud stays even. */
+inline float FragmentSpread(float fragments, bool frozen = false) {
+  if (frozen) return 0.15f + 0.7f * fragments;
+  return 0.35f + 0.5f * fragments;
+}
+
+/** With a clock, Fragments steps through note values instead of
+    milliseconds, so the fragments make rhythms; without one it is free and
+    textural. In beats (one clock pulse is a quarter note). */
+constexpr int kNumDivisions = 8;
+constexpr float kDivisions[kNumDivisions] = {1.f / 32, 1.f / 16, 1.f / 8, 1.f / 4,
+                                             1.f / 2,  1.f,      2.f,     4.f};
+constexpr const char* kDivisionNames[kNumDivisions] = {
+    "1/128", "1/64", "1/32", "1/16", "1/8", "1/4", "1/2", "1"};
+
+inline int FragmentDivision(float fragments) {
+  int i = static_cast<int>(fragments * (kNumDivisions - 1) + 0.5f);
+  return i < 0 ? 0 : (i > kNumDivisions - 1 ? kNumDivisions - 1 : i);
+}
+
+/** The tape character on the repeats. Tape 0..1 goes from a healthy tape
+    to a worn cassette to an old record:
+      0-40 %   healthy tape: lowpass from 16 to 6 kHz
+      40-75 %  worn cassette: lowpass to 2.5 kHz, highpass up to 150 Hz,
+               sample rate 48 down to 12 kHz, 12 down to 8 bits
+      75-100 % old record: band of about 350 Hz to 2.8 kHz, 8 kHz, 6 bits,
+               crackles and pops
+    Hiss rises from 30 %. Hiss and crackles follow the repeats: they sound
+    while there are repeats and die away with them. */
+class Lofi {
+ public:
+  void Init(float sample_rate, uint32_t seed) {
+    sample_rate_ = sample_rate;
+    random_.Seed(seed);
+    Set(0.f);
+  }
+
+  /** Once per block. */
+  void Set(float tape) {
+    auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+    auto ramp = [](float x, float lo, float hi) {
+      return x <= lo ? 0.f : (x >= hi ? 1.f : (x - lo) / (hi - lo));
+    };
+    const float healthy = ramp(tape, 0.f, 0.4f);
+    const float worn = ramp(tape, 0.4f, 0.75f);
+    const float record = ramp(tape, 0.75f, 1.f);
+
+    float lp = 16000.f * powf(6000.f / 16000.f, healthy);
+    lp *= powf(2500.f / 6000.f, worn);
+    lp = lerp(lp, 2800.f, record);
+    float hp = worn > 0.f ? lerp(20.f, 150.f, worn) : 0.f;
+    hp = lerp(hp, 350.f, record);
+    lp_coeff_ = 1.f - expf(-TWOPI_F * lp / sample_rate_);
+    hp_coeff_ = hp > 0.f ? 1.f - expf(-TWOPI_F * hp / sample_rate_) : 0.f;
+
+    float rate = worn > 0.f ? 48000.f * powf(12000.f / 48000.f, worn)
+                            : sample_rate_;
+    rate = lerp(rate, 8000.f, record);
+    hold_increment_ = rate >= sample_rate_ ? 0.f : rate / sample_rate_;
+
+    float bits = worn > 0.f ? lerp(12.f, 8.f, worn) : 0.f;
+    if (record > 0.f) bits = lerp(8.f, 6.f, record);
+    steps_ = bits > 0.f ? exp2f(bits - 1.f) : 0.f;
+
+    hiss_ = 0.004f * ramp(tape, 0.3f, 1.f) * ramp(tape, 0.3f, 1.f);
+    crackle_rate_ = 12.f * record / sample_rate_;  // up to 12 per second
+  }
+
+  /** envelope: how much repeat is sounding, 0..1, gates hiss and crackles.
+      noise false on the feedback path, so noise never builds up there. */
+  void Process(float* l, float* r, float envelope, bool noise) {
+    float x[2] = {*l, *r};
+
+    // Sample rate reduction: hold a sample until the slower clock ticks.
+    if (hold_increment_ > 0.f) {
+      hold_phase_ += hold_increment_;
+      if (hold_phase_ >= 1.f) {
+        hold_phase_ -= 1.f;
+        held_[0] = x[0];
+        held_[1] = x[1];
+      }
+      x[0] = held_[0];
+      x[1] = held_[1];
+    }
+    // Fewer bits.
+    if (steps_ > 0.f) {
+      for (auto& v : x) v = roundf(v * steps_) / steps_;
+    }
+    // Hiss and crackles, through the same narrow band as the music.
+    if (noise) {
+      const float gate = fminf(1.f, envelope * 8.f);
+      if (hiss_ > 0.f) {
+        x[0] += hiss_ * gate * random_.Bipolar();
+        x[1] += hiss_ * gate * random_.Bipolar();
+      }
+      if (crackle_rate_ > 0.f && random_.Uniform() < crackle_rate_) {
+        const float u = random_.Uniform();
+        crackle_ = (0.03f + 0.25f * u * u * u) * gate *
+                   (random_.Uniform() < 0.5f ? -1.f : 1.f);
+      }
+      x[0] += crackle_;
+      x[1] += crackle_ * 0.8f;
+      crackle_ *= 0.82f;  // a click of a fraction of a millisecond
+    }
+    for (int c = 0; c < 2; c++) {
+      if (hp_coeff_ > 0.f) {
+        highpass_[c] += hp_coeff_ * (x[c] - highpass_[c]);
+        x[c] -= highpass_[c];
+      }
+      lowpass_[c][0] += lp_coeff_ * (x[c] - lowpass_[c][0]);
+      lowpass_[c][1] += lp_coeff_ * (lowpass_[c][0] - lowpass_[c][1]);
+      x[c] = lowpass_[c][1];
+    }
+    *l = x[0];
+    *r = x[1];
+  }
+
+ private:
+  float sample_rate_ = kSampleRate;
+  Random random_;
+  float lp_coeff_ = 1.f, hp_coeff_ = 0.f;
+  float hold_increment_ = 0.f, hold_phase_ = 0.f;
+  float held_[2] = {0.f, 0.f};
+  float steps_ = 0.f;
+  float hiss_ = 0.f, crackle_rate_ = 0.f, crackle_ = 0.f;
+  float highpass_[2] = {0.f, 0.f};
+  float lowpass_[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+};
+
+class Engine {
+ public:
+  void Init(float sample_rate, float* tape_l, float* tape_r,
+            size_t tape_length) {
+    sample_rate_ = sample_rate;
+    tape_.Init(tape_l, tape_r, tape_length);
+    random_.Seed(0x43686f63u);  // "Choc"
+
+    delay_ = 0.3f * sample_rate_;
+    for (auto& f : fragment_) f.active = false;
+    stream_next_ = 0.f;
+    pending_ = 0;
+
+    wobble_phase_ = flutter_phase_ = 0.f;
+    feedback_[0] = feedback_[1] = 0.f;
+    lofi_out_.Init(sample_rate_, 0x6c6f6669u);
+    lofi_feedback_.Init(sample_rate_, 0x74617065u);
+    wet_envelope_ = 0.f;
+    hit_ = body_ = 0.f;
+
+    env_fast_ = env_slow_ = 0.f;
+    refractory_ = 0;
+
+    clock_period_ = 0.f;
+    since_clock_ = 0;
+    clock_count_ = 0;
+    clock_pending_ = false;
+    grid_phase_ = 0.f;
+
+    frozen_ = false;
+    algorithm_ = 0;
+    for (int i = 0; i < kNumAlgorithms; i++) {
+      mix_[i] = pattern_mix_[i] = i == kClean ? 1.f : 0.f;
+    }
+    Blend();
+    step_ = 0;
+    GeneratePattern(0.f);
+  }
+
+  void SetParams(const Params& params) {
+    params_ = params;
+    if (params_.pad) {
+      // The pad blends the characters, like a Kaoss Pad.
+      PadMix(params_.pad_x, params_.pad_y, mix_);
+      int a = 0;
+      for (int i = 1; i < kNumAlgorithms; i++) {
+        if (mix_[i] > mix_[a]) a = i;
+      }
+      algorithm_ = a;
+    } else {
+      // The error pot picks one character in fixed zones, with a little
+      // hysteresis so a CV or a shaky pot does not flicker between two.
+      const float zone = params_.error * kNumAlgorithms;
+      if (fabsf(zone - (algorithm_ + 0.5f)) > 0.58f) {
+        int a = static_cast<int>(zone);
+        if (a < 0) a = 0;
+        if (a > kNumAlgorithms - 1) a = kNumAlgorithms - 1;
+        algorithm_ = a;
+      }
+      for (int i = 0; i < kNumAlgorithms; i++) {
+        mix_[i] = i == algorithm_ ? 1.f : 0.f;
+      }
+    }
+    Blend();
+    // A new pattern once the blend has moved far enough from the one the
+    // pattern was made with: right away when the pot changes zone, every
+    // little while when the pad is dragged. Otherwise the loop just mutates.
+    float moved = 0.f;
+    for (int i = 0; i < kNumAlgorithms; i++) {
+      moved += fabsf(mix_[i] - pattern_mix_[i]);
+    }
+    if (moved > 0.3f) {
+      for (int i = 0; i < kNumAlgorithms; i++) pattern_mix_[i] = mix_[i];
+      GeneratePattern(params_.chaos);
+    }
+  }
+
+  /** A rising edge at CV1. */
+  void ClockTick() { clock_pending_ = true; }
+
+  /** A key, like the seed of Beads or the trigger of Clouds: fragments are
+      born at a place on the stretch that repeats (0 its start, 1 its end),
+      as loud as velocity (0..1). Spread at its minimum is one fragment right
+      there; higher, a few more, scattered around the place and in time, a
+      small cloud per key. Call between Process calls. */
+  void Trigger(float place, float velocity) {
+    if (velocity <= 0.f) return;
+    const float spread = params_.spread;
+    const int count = 1 + static_cast<int>(spread * 6.f + 0.5f);
+    float length = FragmentSeconds(params_.fragments, frozen_) * sample_rate_;
+    if (clock_period_ > 0.f) {
+      length = kDivisions[FragmentDivision(params_.fragments)] * clock_period_;
+    }
+    // Louder for a harder hit, a little more than in proportion; a cloud
+    // shares the level between its fragments.
+    const float level = velocity * sqrtf(velocity) / sqrtf(static_cast<float>(count));
+    for (int k = 0; k < count && pending_ < kMaxTriggers; k++) {
+      Pending& p = waiting_[pending_++];
+      const float scatter = k == 0 ? 0.f : spread * 0.08f * random_.Bipolar();
+      float at = place + scatter;
+      at = at < 0.f ? 0.f : (at > 1.f ? 1.f : at);
+      p.at = Place(at);
+      p.wait = k == 0 ? 0.f : spread * length * random_.Uniform();
+      p.level = level;
+      // With a clock the cloud keeps the note value; free, Spread varies it.
+      p.length = clock_period_ > 0.f
+                     ? length
+                     : length * exp2f(FragmentSpread(params_.fragments, frozen_) *
+                                      2.f * spread * random_.Bipolar());
+    }
+  }
+
+  void Process(const float* in_l, const float* in_r, float* out_l,
+               float* out_r, size_t size) {
+    UpdateFreeze();
+
+    int ratio_index;
+    const float target_delay =
+        TimeSamples(params_.time, sample_rate_, clock_period_, &ratio_index);
+    ratio_index_ = ratio_index;
+    const float max_delay = static_cast<float>(tape_.available()) - 64.f;
+    float delay_target = target_delay;
+    if (delay_target > max_delay && max_delay > 48.f) delay_target = max_delay;
+    target_delay_ = delay_target;
+
+    const float feedback = params_.sustain;
+    const float tape = params_.tape;
+    const float drive = 1.f + 2.5f * tape;
+    lofi_out_.Set(tape);
+    lofi_feedback_.Set(tape);
+    const float ms = 0.001f * sample_rate_;
+    const float wobble_depth = (0.2f + 1.6f * tape) * ms;  // 0.2 to 1.8 ms
+    const float flutter_depth = 0.12f * tape * ms;
+    // The old record: a slower, deeper wow on top, up to 2.5 ms.
+    const float wow_depth = fmaxf(0.f, (tape - 0.75f) * 4.f) * 2.5f * ms;
+    const float wobble_inc = 0.8f / sample_rate_;
+    const float flutter_inc = 6.3f / sample_rate_;
+    const float wow_inc = 0.33f / sample_rate_;
+    const float envelope_release = expf(-1.f / (0.3f * sample_rate_));
+    // Tape's saturation on the repeats: the hits are pushed into it, so they
+    // break up at the attack and the tail stays clean. Low Tape, almost clean.
+    const float sat_drive = 1.f + 3.f * tape;
+    const float sat_punch = 1.5f * tape;
+    const float hit_attack = 1.f - expf(-1.f / (0.0005f * sample_rate_));
+    const float hit_release = 1.f - expf(-1.f / (0.03f * sample_rate_));
+    const float body_attack = 1.f - expf(-1.f / (0.02f * sample_rate_));
+    const float body_release = 1.f - expf(-1.f / (0.15f * sample_rate_));
+
+    // Mix: equal power, 50/50 at 75 % of the travel.
+    const float m = params_.mix;
+    const float x = m < 0.75f ? m / 0.75f * 0.5f : 0.5f + (m - 0.75f) * 2.f;
+    const float dry_gain = cosf(x * kHalfPi);
+    const float wet_gain = sinf(x * kHalfPi);
+    // Grano is a linear blend: the echo and the fragments are the same
+    // material, an equal power blend would make them louder in the middle.
+    const float grain_gain = params_.grano;
+    const float echo_gain = 1.f - grain_gain;
+
+    for (size_t i = 0; i < size; i++) {
+      // Clock, measured here so it is sample accurate.
+      since_clock_++;
+      if (clock_pending_) {
+        clock_pending_ = false;
+        OnClock();
+      }
+      if (clock_period_ > 0.f &&
+          since_clock_ > static_cast<uint32_t>(clock_period_ * 2.5f) + 4800) {
+        clock_period_ = 0.f;  // the clock stopped, Time is free again
+      }
+
+      // Tape speed wanders: slow wobble plus a faint flutter.
+      wobble_phase_ += wobble_inc;
+      if (wobble_phase_ >= 1.f) wobble_phase_ -= 1.f;
+      flutter_phase_ += flutter_inc;
+      if (flutter_phase_ >= 1.f) flutter_phase_ -= 1.f;
+      wow_phase_ += wow_inc;
+      if (wow_phase_ >= 1.f) wow_phase_ -= 1.f;
+      const float wobble =
+          wobble_depth * 0.5f * (1.f + sinf(TWOPI_F * wobble_phase_)) +
+          flutter_depth * 0.5f * (1.f + sinf(TWOPI_F * flutter_phase_)) +
+          wow_depth * 0.5f * (1.f + sinf(TWOPI_F * wow_phase_));
+
+      // A change of Time glides like a tape speed change.
+      daisysp::fonepole(delay_, target_delay_, 0.0006f);
+
+      if (!frozen_) DetectAttack(in_l[i], in_r[i]);
+      AdvanceGrid();
+
+      // Clean echo.
+      float echo[2];
+      if (frozen_) {
+        ReadLoop(wobble, echo);
+      } else {
+        const double at = tape_.head() - delay_ - wobble;
+        echo[0] = tape_.Read(0, at);
+        echo[1] = tape_.Read(1, at);
+      }
+
+      // Fragments.
+      ProcessBirths();
+      float grains[2] = {0.f, 0.f};
+      ProcessFragments(wobble, grains);
+
+      float wet[2] = {echo_gain * echo[0] + grain_gain * grains[0],
+                      echo_gain * echo[1] + grain_gain * grains[1]};
+      // A transient is the fast envelope well above the slow one; it pushes
+      // the sound into the saturator, up to +10 dB, and it breaks up.
+      const float level = fmaxf(fabsf(wet[0]), fabsf(wet[1]));
+      hit_ += (level - hit_) * (level > hit_ ? hit_attack : hit_release);
+      body_ += (level - body_) * (level > body_ ? body_attack : body_release);
+      const float transient = fminf(2.f, fmaxf(0.f, hit_ - body_) / (body_ + 0.01f));
+      const float push = sat_drive * (1.f + sat_punch * transient);
+      for (int c = 0; c < 2; c++) {
+        wet[c] = daisysp::SoftClip(wet[c] * push) / sat_drive;
+      }
+      // The tape character, on the repeats only. Hiss and crackles follow
+      // how much repeat is sounding.
+      wet_envelope_ = fmaxf(fmaxf(fabsf(wet[0]), fabsf(wet[1])),
+                            wet_envelope_ * envelope_release);
+      lofi_out_.Process(&wet[0], &wet[1], wet_envelope_, true);
+
+      // Feedback through the tape: only the clean echo, darker and saturated
+      // on every pass. Frozen, nothing is written, so nothing degrades.
+      if (!frozen_) {
+        for (int c = 0; c < 2; c++) {
+          feedback_[c] = echo[c];
+        }
+        // Each pass goes through the tape again: a copy of a copy.
+        lofi_feedback_.Process(&feedback_[0], &feedback_[1], 0.f, false);
+        for (int c = 0; c < 2; c++) {
+          feedback_[c] = daisysp::SoftClip(feedback_[c] * drive) / drive;
+        }
+        tape_.Write(daisysp::SoftClip(in_l[i] + feedback * feedback_[0]),
+                    daisysp::SoftClip(in_r[i] + feedback * feedback_[1]));
+      }
+
+      out_l[i] = daisysp::SoftClip(dry_gain * in_l[i] + wet_gain * wet[0]);
+      out_r[i] = daisysp::SoftClip(dry_gain * in_r[i] + wet_gain * wet[1]);
+    }
+  }
+
+  // State for the LED and the simulator's display.
+  bool frozen() const { return frozen_; }
+  /** How much of each character is in the blend, adding up to 1. */
+  float character_mix(int i) const { return mix_[i]; }
+  bool clocked() const { return clock_period_ > 0.f; }
+  float delay_seconds() const { return target_delay_ / sample_rate_; }
+  int ratio_index() const { return ratio_index_; }
+  /** The character that weighs the most in the blend. */
+  int algorithm() const { return algorithm_; }
+  int active_fragments() const {
+    int n = 0;
+    for (const auto& f : fragment_) n += f.active;
+    return n;
+  }
+  /** Count of grid beats and attacks, a change means a new one happened. */
+  uint32_t grid_beats() const { return grid_beats_; }
+  uint32_t attacks() const { return attacks_; }
+
+  /** What a screen needs to draw the tape as a looper: the stretch that
+      repeats, where it is being played, and where each fragment reads.
+      Positions are absolute on the tape, as Tape uses them. */
+  struct View {
+    bool frozen;
+    double head;    // the record head
+    double start;   // the stretch that repeats starts here...
+    float length;   // ...and is this many samples long
+    float cursor;   // where it is being played, 0..1 of the stretch
+    int grains;
+    double grain_at[kMaxFragments];
+    float grain_level[kMaxFragments];  // the fragment's window right now
+  };
+  void GetView(View* v) const {
+    v->frozen = frozen_;
+    v->head = tape_.head();
+    if (frozen_) {
+      v->length = loop_length_;
+      v->start = loop_start_;
+      v->cursor = loop_phase_ / loop_length_;
+    } else {
+      // Not frozen, the echo repeats the last delay time of tape, written
+      // over again on every pass.
+      v->length = delay_ > 1.f ? delay_ : 1.f;
+      v->start = v->head - v->length;
+      v->cursor = 1.f;
+    }
+    v->grains = 0;
+    for (const auto& f : fragment_) {
+      if (!f.active) continue;
+      v->grain_at[v->grains] = f.position;
+      v->grain_level[v->grains] = Window(f);
+      v->grains++;
+    }
+  }
+
+ private:
+  struct Fragment {
+    bool active;
+    double position;   // on the tape, absolute
+    float speed;       // tape samples per output sample, < 0 is reverse
+    float drift;       // speed factor per sample: a gradual pitch glide
+    float phase;       // window, 0..1
+    float increment;   // window advance per sample
+    float attack, release;  // shares of the window spent fading in and out
+    float gain;
+    float lag_l, lag_r;    // stereo place: a real delay on the far side
+    float gain_l, gain_r;
+    // Wow: speed varies by this share, slowly, and a fifth of it fast.
+    float wow, wow_phase, wow_inc, flutter_phase, flutter_inc;
+    float cut_from, cut_to;  // the gap, in window phase; equal is none
+  };
+
+  struct Step {
+    Accident accident;
+    float value;  // a random choice fixed with the step, e.g. x2 or x1/2
+  };
+
+  struct Recipe {  // a fragment before it starts, kept for repeats
+    double start;
+    float speed;
+    float length;
+    float drift;  // semitones the fragment glides by, over its length
+    float wow;    // cents the pitch undulates by, either way; 0 is steady
+    float cut_at, cut_length;  // a gap, as shares of the fragment; 0 is none
+  };
+
+  static constexpr float kHalfPi = 1.57079632679f;
+
+  void UpdateFreeze() {
+    const bool freezing = params_.freeze && !frozen_;
+    frozen_ = params_.freeze;
+    if (!freezing) return;
+    // What was playing stays: the Explorer at the centre is this moment.
+    UpdateLoopLength();
+    loop_phase_ = 0.f;
+    scrub_back_ = ExplorerBack(ScrubSpan());
+    loop_start_ = LatestStart() - scrub_back_;
+    drag_gain_ = 1.f;
+  }
+
+  /** The frozen loop is as long as the delay time: Time is still Time, and
+      it changes how long the frozen stretch that repeats is. */
+  void UpdateLoopLength() {
+    float length = delay_;
+    if (length < 0.002f * sample_rate_) length = 0.002f * sample_rate_;
+    const float available = static_cast<float>(tape_.available()) - 64.f;
+    if (length > available * 0.5f) length = available * 0.5f;
+    loop_length_ = length > 64.f ? length : 64.f;
+    while (loop_phase_ >= loop_length_) loop_phase_ -= loop_length_;
+  }
+
+  /** Frozen, the loop can start anywhere on the recorded tape: a ring of
+      this many samples that ends at the moment of the freeze. */
+  double ScrubSpan() const {
+    const double span = tape_.available() - loop_length_ - 128.0;
+    return span > 0.0 ? span : 0.0;
+  }
+  /** The latest start, the moment of the freeze (nothing is recorded while
+      frozen, so the record head stays there). */
+  double LatestStart() const { return tape_.head() - 64.0 - loop_length_; }
+
+  /** How far back the Tape Explorer puts the frozen loop. The centre is the
+      moment of the freeze, to the left it goes back in time, to the right
+      forward, round the ring of the tape from its oldest end: the whole
+      travel of the slider is the whole tape once, and both ends meet half
+      way back. */
+  double ExplorerBack(double span) const {
+    if (span <= 0.0) return 0.0;
+    double back = (0.5 - static_cast<double>(params_.explorer)) * span;
+    if (back < 0.0) back += span;
+    return back;
+  }
+
+  void ReadLoop(float wobble, float* out) {
+    UpdateLoopLength();
+    // The place glides, so exploring does not click: it sounds like tape
+    // dragged by hand. The drag is capped at about three octaves up, and
+    // the faster it goes the quieter the loop, down to -12 dB, so a big move
+    // of the Explorer is still heard, organic, but not loud. It takes the
+    // short way round the ring.
+    const double span = ScrubSpan();
+    double distance = ExplorerBack(span) - scrub_back_;
+    if (distance > 0.5 * span) distance -= span;
+    if (distance < -0.5 * span) distance += span;
+    double step = distance * 0.0005;
+    const double kMaxDrag = 7.0;  // samples per sample on top of playback
+    if (step > kMaxDrag) step = kMaxDrag;
+    if (step < -kMaxDrag) step = -kMaxDrag;
+    scrub_back_ += step;
+    // Across the seam of the ring, between the moment of the freeze and the
+    // oldest tape: a splice, so it dips for a moment.
+    if (scrub_back_ >= span && span > 0.0) {
+      scrub_back_ -= span;
+      drag_gain_ = 0.25f;
+    } else if (scrub_back_ < 0.0) {
+      scrub_back_ = span > 0.0 ? scrub_back_ + span : 0.0;
+      if (span > 0.0) drag_gain_ = 0.25f;
+    }
+    // The end of the loop is where the Explorer is; a change of Time moves
+    // its start, gliding like the delay does.
+    loop_start_ = LatestStart() - scrub_back_;
+    const float drag = static_cast<float>(fabs(step));
+    const float duck = fmaxf(0.25f, 1.f / (1.f + 0.6f * drag));
+    // Down quickly, back up gently once the pot rests.
+    drag_gain_ += (duck - drag_gain_) * (duck < drag_gain_ ? 0.01f : 0.0005f);
+    loop_phase_ += 1.f;
+    if (loop_phase_ >= loop_length_) loop_phase_ -= loop_length_;
+    const double at = loop_start_ + loop_phase_ - wobble;
+    const float fade = fminf(0.005f * sample_rate_, loop_length_ * 0.25f);
+    const float into_fade = loop_phase_ - (loop_length_ - fade);
+    for (int c = 0; c < 2; c++) {
+      float y = tape_.Read(c, at);
+      if (into_fade > 0.f) {
+        const float w = into_fade / fade;
+        y = y * (1.f - w) + tape_.Read(c, at - loop_length_) * w;
+      }
+      out[c] = y * drag_gain_;
+    }
+  }
+
+  void OnClock() {
+    if (since_clock_ > 0.002f * sample_rate_ &&
+        since_clock_ < 4.f * sample_rate_) {
+      clock_period_ = static_cast<float>(since_clock_);
+    }
+    since_clock_ = 0;
+    clock_count_++;
+    // The fragments' grid restarts on the clock too: every pulse for values
+    // up to a quarter, every n-th for longer ones.
+    const float beats = kDivisions[FragmentDivision(params_.fragments)];
+    if (beats <= 1.f || clock_count_ % static_cast<uint32_t>(beats + 0.5f) == 0) {
+      sync_tick_ = true;
+    }
+    // Keep the grid locked to the clock: ratios up to x1 restart on every
+    // clock, longer ones on every n-th.
+    if (ratio_index_ >= 0) {
+      const float ratio = kRatios[ratio_index_];
+      if (ratio <= 1.f ||
+          clock_count_ % static_cast<uint32_t>(ratio + 0.5f) == 0) {
+        grid_phase_ = 0.f;
+        OnGridBeat();
+      }
+    }
+  }
+
+  void AdvanceGrid() {
+    grid_phase_ += 1.f;
+    if (grid_phase_ >= target_delay_) {
+      grid_phase_ -= target_delay_;
+      OnGridBeat();
+    }
+  }
+
+  void OnGridBeat() {
+    const bool tape_range = target_delay_ >= 0.05f * sample_rate_;
+    if (tape_range) grid_beats_++;
+  }
+
+  /** Envelope follower with automatic sensitivity, only for the LED: an
+      attack is a jump well above what has been playing lately, so it works
+      the same with a quiet guitar and a 10 Vpp oscillator. Fragments are no
+      longer born from attacks (decided 2026-11-06): always the grid. */
+  void DetectAttack(float l, float r) {
+    const float x = fabsf(0.5f * (l + r));
+    const float fast_a = 1.f - expf(-1.f / (0.001f * sample_rate_));
+    const float fast_r = 1.f - expf(-1.f / (0.03f * sample_rate_));
+    const float slow = 1.f - expf(-1.f / (0.35f * sample_rate_));
+    env_fast_ += (x - env_fast_) * (x > env_fast_ ? fast_a : fast_r);
+    env_slow_ += (env_fast_ - env_slow_) * slow;
+    if (refractory_ > 0) {
+      refractory_--;
+    } else if (env_fast_ > 2.f * env_slow_ + 0.003f) {
+      refractory_ = static_cast<uint32_t>(0.08f * sample_rate_);
+      attacks_++;
+    }
+  }
+
+  // --- Fragments ----------------------------------------------------------
+
+  void ProcessBirths() {
+    ProcessTriggers();
+    if (clock_period_ > 0.f) {
+      SyncedBirths();
+      return;
+    }
+    sync_elapsed_ = 0.f;
+    sync_slot_ = 0.f;
+    sync_tick_ = false;
+    if (frozen_) {
+      // The pad: fragments overlap without pause, each from a random point of
+      // the frozen loop, like Clouds' and Beads' freeze. Nothing plays through
+      // the loop in order, so it has no rhythm: short fragments make a cloud.
+      stream_next_ -= 1.f;
+      if (stream_next_ <= 0.f) {
+        // Short fragments need more of them at once to blend into a cloud
+        // instead of crackling: from 10 at the shortest to 3 at the longest.
+        float overlap = kPadOverlap + 7.f * (1.f - params_.fragments);
+        // Towards the bottom of Fragments the cloud settles: the grains get
+        // a micro attack and a micro decay around a full body (fade from 0.5,
+        // a Hann bell, down to 0.12), so fewer of them are needed and they
+        // come and go less; and they read from a narrower window. Not
+        // completely still, a little.
+        const float settle = fmaxf(0.f, 1.f - params_.fragments / 0.25f);
+        const float fade = 0.5f - 0.38f * settle;
+        overlap += (4.f - overlap) * settle;
+        // Like Clouds: short fragments all read from one frozen instant, a
+        // window a few times their length, so the timbre stays put and the
+        // drone is steady. Longer fragments spread over the whole loop.
+        const float centre =
+            FragmentSeconds(params_.fragments, true) * sample_rate_;
+        float window =
+            fmaxf((4.f - 2.5f * settle) * centre, 0.01f * sample_rate_);
+        const float most = static_cast<float>(tape_.available()) * 0.5f;
+        if (window > most) window = most;
+        // A window shorter than the loop sits in its middle; a longer one,
+        // for long fragments, reaches back from the end of the loop into
+        // older tape.
+        const double at = FrozenPoint(window);
+        const float length = Born() ? Spawn(at, 1.f, overlap, fade)
+                                    : FragmentSeconds(params_.fragments, true) * sample_rate_;
+        stream_next_ = fmaxf(12.f, length / overlap);
+      }
+      return;
+    }
+    // The fragments follow the echo, back to back: the delay, chopped. The
+    // Tape Explorer moves where on the tape they read.
+    stream_next_ -= 1.f;
+    if (stream_next_ <= 0.f) {
+      // Short fragments are percussive: they let the hit through.
+      const float length = Born() ? Spawn(LivePoint(), 1.f, kOverlap, 0.5f, 0.f, 0.08f)
+                                  : FragmentSeconds(params_.fragments) * sample_rate_;
+      stream_next_ = fmaxf(24.f, length / kOverlap);
+    }
+  }
+
+  /** Whether a fragment due on the grid is born: Density's chance. */
+  bool Born() {
+    const float d = params_.density;
+    return d >= 1.f || (d > 0.f && random_.Uniform() < d);
+  }
+
+  /** Not frozen, where the fragments read: with the echo, moved by the
+      Tape Explorer. */
+  double LivePoint() const { return tape_.head() - delay_ - ExplorerOffset(); }
+
+  /** Where a place on the stretch that repeats is, 0..1: frozen, the frozen
+      loop (which the Tape Explorer moves); otherwise the last delay time of
+      tape, from where the echo reads towards the record head. */
+  double Place(float place) const {
+    if (frozen_) return loop_start_ + static_cast<double>(place) * loop_length_;
+    return LivePoint() + static_cast<double>(place) * delay_;
+  }
+
+  /** The keys' fragments: each trigger lets a few be born, spread in time
+      over a fragment's length by Spread, one per sample at most. */
+  void ProcessTriggers() {
+    for (int i = 0; i < pending_; i++) {
+      Pending& p = waiting_[i];
+      p.wait -= 1.f;
+      if (p.wait > 0.f) continue;
+      Spawn(p.at, p.level, 1.f, 0.5f, p.length, 0.3f);
+      waiting_[i] = waiting_[--pending_];
+      return;
+    }
+  }
+
+  /** A random point to read from in a window of the frozen loop. A window
+      shorter than the loop sits in its middle; a longer one, for long
+      fragments, reaches back from the end of the loop into older tape. */
+  double FrozenPoint(float window) {
+    const float most = static_cast<float>(tape_.available()) * 0.5f;
+    if (window > most) window = most;
+    const double origin = window <= loop_length_
+                              ? loop_start_ + 0.5 * (loop_length_ - window)
+                              : loop_start_ + loop_length_ - window;
+    return origin + random_.Uniform() * window;
+  }
+
+  /** With a clock the fragments are rhythmic: each is born on the pulse of
+      its note value and lasts that long, and the grid restarts with the
+      clock so it never drifts. Spread mixes in the neighbouring values, so
+      it loosens up but stays on the grid. Frozen too: the frozen tape
+      played in time, from random points. */
+  void SyncedBirths() {
+    sync_elapsed_ += 1.f;
+    bool due = sync_elapsed_ >= sync_slot_;
+    if (sync_tick_) {
+      sync_tick_ = false;
+      // Unless one was born just now, a little early: then that one counts.
+      if (sync_elapsed_ > 0.3f * sync_slot_) due = true;
+    }
+    if (!due) return;
+    int division = FragmentDivision(params_.fragments);
+    const float spread = params_.spread;
+    if (random_.Uniform() < 0.8f * spread) {
+      const int far = random_.Uniform() < (spread - 0.6f) * 1.25f ? 2 : 1;
+      division += random_.Uniform() < 0.5f ? -far : far;
+      if (division < 0) division = 0;
+      if (division > kNumDivisions - 1) division = kNumDivisions - 1;
+    }
+    const float slot = kDivisions[division] * clock_period_;
+    sync_slot_ = slot;
+    sync_elapsed_ = 0.f;
+    if (!Born()) return;
+    const double at = frozen_ ? FrozenPoint(fmaxf(4.f * slot, 0.01f * sample_rate_))
+                              : LivePoint();
+    Spawn(at, 1.f, 1.f, 0.5f, slot, 0.3f);
+  }
+
+  /** Not frozen, how much further back than the echo the fragments read. At
+      the centre they read with the echo; to the left, older tape, up to all
+      that is recorded (finer near the centre); to the right, fresher, up to
+      right behind the record head. The rhythm stays Time's. */
+  double ExplorerOffset() const {
+    const float e = 2.f * (params_.explorer - 0.5f);
+    if (e >= 0.f) return -static_cast<double>(e * delay_);
+    const double most = tape_.available() - delay_ - 0.05 * sample_rate_;
+    return most > 0.0 ? e * e * most : 0.0;
+  }
+
+  float PickSemitones() {
+    // Voices: clean at noon, -12 to the left, +12, then +7, then +24 to the
+    // right.
+    const float v = params_.voices;
+    float d = fabsf(v - 0.5f) * 2.f;
+    d = d < 0.04f ? 0.f : (d - 0.04f) / 0.96f;
+    if (d <= 0.f) return 0.f;
+    const float u = random_.Uniform();
+    if (v < 0.5f) return u < d * 0.85f ? -12.f : 0.f;
+    const float w0 = fmaxf(0.1f, 1.f - d);
+    const float w12 = d;
+    const float w7 = fmaxf(0.f, (d - 0.4f) / 0.6f) * 0.7f;
+    const float w24 = fmaxf(0.f, (d - 0.7f) / 0.3f) * 0.6f;
+    float pick = u * (w0 + w12 + w7 + w24);
+    if ((pick -= w0) < 0.f) return 0.f;
+    if ((pick -= w12) < 0.f) return 12.f;
+    if ((pick -= w7) < 0.f) return 7.f;
+    return 24.f;
+  }
+
+  /** Starts a fragment reading from start (absolute tape position). Returns
+      its length, so the caller knows when the next one is due.
+      overlap: how many sound at once, to keep the level even.
+      fade: the share of the window fading in and again out, 0.5 a bell.
+      length: in samples, or 0 for Fragments' zone, varied by Spread.
+      percussive: fragments shorter than this many seconds get a percussive
+      shape instead, so the hit gets through; 0 never. */
+  float Spawn(double start, float level, float overlap, float fade,
+              float length = 0.f, float percussive = 0.f) {
+    Recipe recipe;
+    if (length > 0.f) {
+      recipe.length = length;
+    } else {
+      // Spread scales how much the lengths vary: half way is how it always
+      // was, 0 is every fragment the same, all the way twice as much.
+      const float centre =
+          FragmentSeconds(params_.fragments, frozen_) * sample_rate_;
+      const float spread =
+          FragmentSpread(params_.fragments, frozen_) * 2.f * params_.spread;
+      recipe.length = centre * exp2f(spread * random_.Bipolar());
+    }
+    recipe.speed = exp2f((PickSemitones() + params_.pitch) / 12.f);
+    recipe.drift = 0.f;
+    recipe.wow = 0.f;
+    recipe.cut_at = recipe.cut_length = 0.f;
+    recipe.start = start;
+    float gain = level / overlap;  // Start evens it out by the window's shape
+
+    // The error pattern decides this fragment's accident.
+    const Step step = pattern_[step_];
+    step_++;
+    if (step_ >= kPatternSteps) {
+      step_ = 0;
+      MutatePattern();
+    }
+    switch (step.accident) {
+      case kReverse:
+        recipe.speed = -recipe.speed;
+        break;
+      case kDrift:
+        // A gradual glide up or down to a random interval, fixed with the
+        // step, like a tape motor speeding up or dragging.
+        recipe.drift = (step.value * 2.f - 1.f) * kDriftSemitones;
+        break;
+      case kSpeed:
+        recipe.speed *= step.value < 0.5f ? 2.f : 0.5f;
+        break;
+      case kDropout:
+        gain *= step.value < 0.6f ? 0.f : 0.2f;
+        break;
+      case kJump: {
+        const double span = fmin(tape_.available() - 256.0,
+                                 4.0 * sample_rate_);
+        if (span > 0.0) recipe.start = tape_.head() - 128.0 - step.value * span;
+        break;
+      }
+      case kRepeat:
+        if (has_last_) recipe = last_;
+        break;
+      case kLength:
+        recipe.length *= step.value < 0.5f ? 0.3f : 2.5f;
+        break;
+      case kWow:
+        // Gentle on its own, about 20 cents; CV2 takes it up to 50. Twice as
+        // deep in Degraded, so in between as deep as its share of the wow.
+        recipe.wow = (18.f + 30.f * params_.chaos) * (0.6f + 0.4f * step.value) *
+                     (1.f + deep_wow_);
+        break;
+      case kCut:
+        recipe.cut_at = 0.1f + 0.6f * random_.Uniform();
+        recipe.cut_length = 0.08f + 0.25f * step.value;
+        break;
+      case kDip:
+        gain *= 0.35f + 0.35f * step.value;
+        break;
+      default:
+        break;
+    }
+    last_ = recipe;
+    has_last_ = true;
+
+    Start(recipe, gain, fade, percussive);
+    return recipe.length;
+  }
+
+  void Start(const Recipe& recipe, float gain, float fade, float percussive) {
+    // Keep the whole read inside recorded tape: no time travel past the
+    // record head (Beads' "light cones").
+    const float end_speed =
+        fabsf(recipe.speed) * exp2f(recipe.drift / 12.f);
+    const float wow = recipe.wow * 0.000578f;  // cents to a share of speed
+    const float travel = fmaxf(fabsf(recipe.speed), end_speed) *
+                         recipe.length * (1.f + 1.2f * wow);
+    double start = recipe.start;
+    const double latest = tape_.head() - 64.0 - travel;
+    if (start > latest) start = latest;
+    if (start < tape_.oldest()) start = tape_.oldest();
+
+    Fragment* f = nullptr;
+    for (auto& candidate : fragment_) {
+      if (!candidate.active) {
+        f = &candidate;
+        break;
+      }
+    }
+    if (!f) {  // all busy: take the one closest to its end
+      f = &fragment_[0];
+      for (auto& candidate : fragment_) {
+        if (candidate.phase > f->phase) f = &candidate;
+      }
+    }
+    f->active = true;
+    f->speed = recipe.speed;
+    f->position = recipe.speed < 0.f ? start + travel : start;
+    f->drift = exp2f(recipe.drift / 12.f / fmaxf(recipe.length, 16.f));
+    f->phase = 0.f;
+    f->increment = 1.f / fmaxf(recipe.length, 16.f);
+    // Short fragments, percussive: in in a millisecond and a half, then a long
+    // decay, so the attack of the material on the tape gets through instead
+    // of drowning in a bell. Twice as long, back to the bell.
+    f->attack = f->release = fade;
+    if (percussive > 0.f) {
+      const float seconds = recipe.length / sample_rate_;
+      float p = (2.f * percussive - seconds) / percussive;
+      p = p < 0.f ? 0.f : (p > 1.f ? 1.f : p);
+      const float attack = fminf(0.1f, 0.0015f * sample_rate_ / fmaxf(recipe.length, 16.f));
+      f->attack = fade + (attack - fade) * p;
+      f->release = fade + (0.65f - fade) * p;
+    }
+    // Overlapping windows add up to overlap times their mean: a smooth fade
+    // of share a has a mean of a / 2, so the mean is 1 - (attack+release)/2.
+    f->gain = gain / (1.f - 0.5f * (f->attack + f->release));
+    // The wow lasts at least about a cycle and a half in the fragment, so
+    // short fragments waver faster: 0.7 to 6 Hz. The flutter, 10 to 14 Hz.
+    f->wow = wow;
+    f->cut_from = recipe.cut_at;
+    f->cut_to = recipe.cut_at + recipe.cut_length;
+    const float seconds = recipe.length / sample_rate_;
+    f->wow_inc = fminf(6.f, fmaxf(0.7f, 1.5f / fmaxf(seconds, 0.01f))) / sample_rate_;
+    f->flutter_inc = (10.f + 4.f * random_.Uniform()) / sample_rate_;
+    f->wow_phase = random_.Uniform();
+    f->flutter_phase = random_.Uniform();
+
+    // Stereo place: a real delay of up to 0.8 ms on the far side, plus a
+    // little level difference, so each fragment comes from somewhere.
+    const float pan = random_.Bipolar();
+    const float lag = fabsf(pan) * 0.0008f * sample_rate_;
+    f->lag_l = pan > 0.f ? lag : 0.f;
+    f->lag_r = pan < 0.f ? lag : 0.f;
+    f->gain_l = pan > 0.f ? 1.f - 0.35f * pan : 1.f;
+    f->gain_r = pan < 0.f ? 1.f + 0.35f * pan : 1.f;
+  }
+
+  /** A cheap sine for the wow, a parabola per half cycle: sinf for every
+      fragment and every sample is too much for the module. phase 0..1. */
+  static float Wave(float phase) {
+    const float x = 2.f * phase - 1.f;
+    return 4.f * x * (1.f - fabsf(x));
+  }
+
+  /** Smooth fade in, full body, smooth fade out. With both at 0.5 it is a
+      Hann window; smaller, a micro attack and a micro decay; percussive, a
+      very short attack and a long decay. */
+  static float Window(const Fragment& f) {
+    float window = f.gain;
+    if (f.phase < f.attack) {
+      const float s = sinf(1.57079632f * f.phase / f.attack);
+      window *= s * s;
+    } else if (1.f - f.phase < f.release) {
+      const float s = sinf(1.57079632f * (1.f - f.phase) / f.release);
+      window *= s * s;
+    }
+    if (f.cut_to > f.cut_from) {
+      // The gap opens and closes in half a millisecond: abrupt, no click.
+      const float ramp = 24.f * f.increment;
+      const float into = fminf(f.phase - f.cut_from, f.cut_to - f.phase);
+      if (into > 0.f) window *= into < ramp ? 1.f - into / ramp : 0.f;
+    }
+    return window;
+  }
+
+  void ProcessFragments(float wobble, float* out) {
+    for (auto& f : fragment_) {
+      if (!f.active) continue;
+      const float window = Window(f);
+      if (window > 0.f) {
+        const double at = f.position - wobble;
+        out[0] += window * f.gain_l * tape_.Read(0, at - f.lag_l);
+        out[1] += window * f.gain_r * tape_.Read(1, at - f.lag_r);
+        if (f.wow > 0.f) {
+          // The faintest hiss, shaped by the fragment, as tape rubbing.
+          out[0] += window * 0.002f * random_.Bipolar();
+          out[1] += window * 0.002f * random_.Bipolar();
+        }
+      }
+      float speed = f.speed;
+      if (f.wow > 0.f) {
+        f.wow_phase += f.wow_inc;
+        if (f.wow_phase >= 1.f) f.wow_phase -= 1.f;
+        f.flutter_phase += f.flutter_inc;
+        if (f.flutter_phase >= 1.f) f.flutter_phase -= 1.f;
+        speed *= 1.f + f.wow * (Wave(f.wow_phase) + 0.2f * Wave(f.flutter_phase));
+      }
+      f.position += speed;
+      f.speed *= f.drift;  // 1 unless the fragment drifts
+      f.phase += f.increment;
+      if (f.phase >= 1.f) f.active = false;
+    }
+  }
+
+  // --- Error pattern ------------------------------------------------------
+
+  /** The blend of the characters as one: how many steps get an accident,
+      and how likely each accident is, from every character in the blend by
+      its share. */
+  void Blend() {
+    density_ = 0.f;
+    for (int k = 0; k < kNumAccidents; k++) accident_[k] = 0.f;
+    float wow = 0.f, deep = 0.f;
+    for (int i = 0; i < kNumAlgorithms; i++) {
+      const Algorithm& a = kAlgorithms[i];
+      if (mix_[i] <= 0.f || a.density <= 0.f) continue;
+      float total = 0.f;
+      for (int k = 1; k < kNumAccidents; k++) total += a.weight[k];
+      if (total <= 0.f) continue;
+      const float share = mix_[i] * a.density;
+      density_ += share;
+      for (int k = 1; k < kNumAccidents; k++) {
+        accident_[k] += share * a.weight[k] / total;
+      }
+      const float w = share * a.weight[kWow] / total;
+      wow += w;
+      if (i == kDegraded) deep += w;
+    }
+    deep_wow_ = wow > 0.f ? deep / wow : 0.f;
+  }
+
+  Step NewStep(float density) {
+    Step step = {kNone, random_.Uniform()};
+    if (random_.Uniform() >= density) return step;
+    float total = 0.f;
+    for (int k = 1; k < kNumAccidents; k++) total += accident_[k];
+    if (total <= 0.f) return step;
+    float pick = random_.Uniform() * total;
+    for (int k = 1; k < kNumAccidents; k++) {
+      pick -= accident_[k];
+      if (pick < 0.f) {
+        step.accident = static_cast<Accident>(k);
+        break;
+      }
+    }
+    return step;
+  }
+
+  float Density(float chaos) const {
+    if (density_ <= 0.f) return 0.f;  // Clean stays clean
+    // CV2 adds chaos to all but the share of Clean.
+    return fminf(1.f, density_ + 0.65f * chaos * (1.f - mix_[kClean]));
+  }
+
+  void GeneratePattern(float chaos) {
+    const float density = Density(chaos);
+    for (auto& step : pattern_) step = NewStep(density);
+  }
+
+  /** A living loop: every time round a few steps change. CV2 makes it many
+      more, and more of them accidents. */
+  void MutatePattern() {
+    const float chaos = params_.chaos;
+    const float rate = 0.04f + 0.57f * chaos;
+    const float density = Density(chaos);
+    for (auto& step : pattern_) {
+      if (random_.Uniform() < rate) step = NewStep(density);
+    }
+  }
+
+  float sample_rate_ = kSampleRate;
+  Params params_;
+  Tape tape_;
+  Random random_;
+
+  float delay_ = 0.f;
+  float target_delay_ = 0.f;
+  int ratio_index_ = -1;
+
+  Fragment fragment_[kMaxFragments] = {};
+  float stream_next_ = 0.f;  // fragments stream, or the frozen pad
+  struct Pending {  // a key's fragment, waiting to be born
+    double at;
+    float wait, level, length;
+  };
+  Pending waiting_[kMaxTriggers] = {};
+  int pending_ = 0;
+  float sync_elapsed_ = 0.f;  // with a clock: since the last fragment...
+  float sync_slot_ = 0.f;     // ...and how long its note value is
+  bool sync_tick_ = false;    // a clock pulse on the fragments' grid
+  Recipe last_ = {};
+  bool has_last_ = false;
+
+  float wobble_phase_ = 0.f, flutter_phase_ = 0.f;
+  float feedback_[2] = {0.f, 0.f};
+  float wow_phase_ = 0.f;
+  Lofi lofi_out_, lofi_feedback_;
+  float wet_envelope_ = 0.f;
+  float hit_ = 0.f, body_ = 0.f;  // fast and slow envelopes of the repeats
+
+  float env_fast_ = 0.f, env_slow_ = 0.f;
+  uint32_t refractory_ = 0;
+  uint32_t attacks_ = 0;
+
+  float clock_period_ = 0.f;
+  uint32_t since_clock_ = 0;
+  uint32_t clock_count_ = 0;
+  bool clock_pending_ = false;
+  float grid_phase_ = 0.f;
+  uint32_t grid_beats_ = 0;
+
+  bool frozen_ = false;
+  double loop_start_ = 0.0;
+  float loop_length_ = 0.f;
+  float loop_phase_ = 0.f;
+  double scrub_back_ = 0.0;  // frozen: how far back the Explorer has gone
+  float drag_gain_ = 1.f;    // frozen: the loop ducks while it is dragged
+
+  int algorithm_ = 0;
+  float mix_[kNumAlgorithms] = {};          // the blend of the characters
+  float pattern_mix_[kNumAlgorithms] = {};  // the blend the pattern was made with
+  float density_ = 0.f;                     // of the blend
+  float accident_[kNumAccidents] = {};      // of the blend
+  float deep_wow_ = 0.f;  // share of the wow that comes from Degraded
+  int step_ = 0;
+  Step pattern_[kPatternSteps] = {};
+};
+
+/** LED colour, shared by firmware and simulator. The colour is the layer
+    the pots are on, the same as on the simulator's screen: corn yellow for
+    the delay, light blue for Shift. Frozen, it breathes slowly in that
+    colour. It flashes on the beats of the tape delay and on attacks.
+    seconds: a running clock, for the breathing. */
+inline void LedColor(bool frozen, bool shift, float flash, float seconds,
+                     float* r, float* g, float* b) {
+  float cr = 1.f, cg = 0.72f, cb = 0.05f;   // delay: corn yellow
+  if (shift) cr = 0.3f, cg = 0.75f, cb = 1.f;  // Shift: light blue
+  float brightness = 0.45f;
+  if (frozen) {
+    // A slow breath, about every two seconds.
+    const float breath = 0.5f - 0.5f * cosf(TWOPI_F * 0.5f * seconds);
+    brightness = 0.12f + 0.6f * breath;
+  }
+  brightness += (1.f - brightness) * flash;
+  *r = cr * brightness;
+  *g = cg * brightness;
+  *b = cb * brightness;
+}
+
+}  // namespace tapedesigner
