@@ -35,6 +35,7 @@ constexpr float kOverlap = 2.f;     // otherwise: back to back, crossfaded
 constexpr int kPatternSteps = 16;
 constexpr int kNumAlgorithms = 8;
 constexpr int kMaxTriggers = 32;  // fragments from the keys, waiting to be born
+constexpr int kMaxHeld = 16;      // keys held down at once, each looping its place
 
 /** Everything in 0..1, the way the Carciofo reads its pots and CVs. */
 struct Params {
@@ -398,6 +399,7 @@ class Engine {
     for (auto& f : fragment_) f.active = false;
     stream_next_ = 0.f;
     pending_ = 0;
+    holding_ = 0;
 
     wobble_phase_ = flutter_phase_ = 0.f;
     feedback_[0] = feedback_[1] = 0.f;
@@ -475,10 +477,7 @@ class Engine {
     if (velocity <= 0.f) return;
     const float spread = params_.spread;
     const int count = 1 + static_cast<int>(spread * 6.f + 0.5f);
-    float length = FragmentSeconds(params_.fragments, frozen_) * sample_rate_;
-    if (clock_period_ > 0.f) {
-      length = kDivisions[FragmentDivision(params_.fragments)] * clock_period_;
-    }
+    const float length = TriggerLength();
     // Louder for a harder hit, a little more than in proportion; a cloud
     // shares the level between its fragments.
     const float level = velocity * sqrtf(velocity) / sqrtf(static_cast<float>(count));
@@ -497,6 +496,33 @@ class Engine {
                                       2.f * spread * random_.Bipolar());
     }
   }
+
+  /** A key with a gate: pressed (velocity above 0), it triggers like
+      Trigger and, while it stays down, triggers again from the same place
+      every fragment length (the note value with a clock), so the place loops
+      until the key is released (velocity 0), like a sampler with its gate.
+      A short note is a single shot, as before: the fragment playing when the
+      key comes up always ends its window, never cut. key tells the keys
+      apart (the MIDI note). Call between Process calls. */
+  void Hold(int key, float place, float velocity) {
+    Release(key);  // the same key again starts over
+    if (velocity <= 0.f) return;
+    Trigger(place, velocity);
+    if (holding_ >= kMaxHeld) return;
+    Held& h = held_[holding_++];
+    h.key = key;
+    h.place = place;
+    h.velocity = velocity;
+    h.next = TriggerLength();
+  }
+
+  void Release(int key) {
+    for (int i = 0; i < holding_; i++) {
+      if (held_[i].key == key) held_[i--] = held_[--holding_];
+    }
+  }
+
+  void ReleaseAll() { holding_ = 0; }
 
   void Process(const float* in_l, const float* in_r, float* out_l,
                float* out_r, size_t size) {
@@ -866,6 +892,7 @@ class Engine {
   // --- Fragments ----------------------------------------------------------
 
   void ProcessBirths() {
+    ProcessHeld();
     ProcessTriggers();
     if (clock_period_ > 0.f) {
       SyncedBirths();
@@ -937,6 +964,28 @@ class Engine {
   double Place(float place) const {
     if (frozen_) return loop_start_ + static_cast<double>(place) * loop_length_;
     return LivePoint() + static_cast<double>(place) * delay_;
+  }
+
+  /** How long a key's fragment lasts: Fragments, or its note value with a
+      clock. */
+  float TriggerLength() const {
+    if (clock_period_ > 0.f) {
+      return kDivisions[FragmentDivision(params_.fragments)] * clock_period_;
+    }
+    return FragmentSeconds(params_.fragments, frozen_) * sample_rate_;
+  }
+
+  /** Keys held down: each triggers again from its place every fragment
+      length. The place is on the stretch that repeats, so frozen it loops
+      the same bit of tape, and otherwise it follows the echo. */
+  void ProcessHeld() {
+    for (int i = 0; i < holding_; i++) {
+      Held& h = held_[i];
+      h.next -= 1.f;
+      if (h.next > 0.f) continue;
+      Trigger(h.place, h.velocity);
+      h.next += fmaxf(TriggerLength(), 24.f);
+    }
   }
 
   /** The keys' fragments: each trigger lets a few be born, spread in time
@@ -1319,6 +1368,12 @@ class Engine {
   };
   Pending waiting_[kMaxTriggers] = {};
   int pending_ = 0;
+  struct Held {  // a key held down, looping its place
+    int key;
+    float place, velocity, next;
+  };
+  Held held_[kMaxHeld] = {};
+  int holding_ = 0;
   float sync_elapsed_ = 0.f;  // with a clock: since the last fragment...
   float sync_slot_ = 0.f;     // ...and how long its note value is
   bool sync_tick_ = false;    // a clock pulse on the fragments' grid
