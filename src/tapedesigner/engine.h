@@ -161,7 +161,6 @@ constexpr const char* kRatioNames[kNumRatios] = {
     "/8", "/4", "/3", "/2", "/1.5", "x1", "x2", "x3", "x4", "x5", "x8"};
 
 constexpr float kMicroSplit = 1.f / 3.f;  // Time: micro below, tape above
-constexpr float kLoopZone = 0.85f;  // Time: share of the tape part before loop
 
 /** Small and fast random numbers, the same on every platform. */
 class Random {
@@ -233,8 +232,11 @@ class Tape {
 };
 
 /** Delay time in samples. The first third of the pot is micro (1 to 50 ms,
-    always free), the rest is tape delay: 50 ms to 2.5 s free and then the
-    loop zone up to 10 s, or a ratio of the clock period when a clock runs. */
+    always free), the rest is tape delay: 50 ms to 2.5 s free, or a ratio of
+    the clock period when a clock runs. Until 2026-11-13 the last 15 % was a
+    loop zone up to 10 s; JKO found it too long ("es un delay muy largo"),
+    and frozen it made a loop longer than Position's reach. Long loops are
+    the cassette's (Loop) now. */
 inline float TimeSamples(float time, float sample_rate, float clock_period,
                          int* ratio_index) {
   *ratio_index = -1;
@@ -250,11 +252,8 @@ inline float TimeSamples(float time, float sample_rate, float clock_period,
     *ratio_index = i;
     return clock_period * kRatios[i];
   }
-  // Free: 50 ms to 2.5 s over most of the travel; the last 15 % is the loop
-  // zone, 2.5 to 10 s, an ultra slow delay that, with Sustain and Tape up,
-  // wears away a little on every pass.
-  if (u <= kLoopZone) return 0.05f * powf(50.f, u / kLoopZone) * sample_rate;
-  return 2.5f * powf(4.f, (u - kLoopZone) / (1.f - kLoopZone)) * sample_rate;
+  // Free: 50 ms to 2.5 s.
+  return 0.05f * powf(50.f, u) * sample_rate;
 }
 
 /** Centre of the fragment length zone, in seconds. */
