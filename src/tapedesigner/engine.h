@@ -35,7 +35,12 @@ constexpr float kOverlap = 2.f;     // otherwise: back to back, crossfaded
 constexpr int kPatternSteps = 16;
 constexpr int kNumAlgorithms = 8;
 constexpr int kMaxTriggers = 32;  // fragments from the keys, waiting to be born
-constexpr int kMaxHeld = 16;      // keys held down at once, each looping its place
+constexpr int kMaxHeld = 16;
+// How far Position reaches back on the tape, frozen or not (JKO, 2026-11-13:
+// the whole 30 s made every 1 % a jump of 0.15 s, too coarse to navigate;
+// "quisiera probar con solamente 5 segundos y ver"). The tape still keeps
+// 30 s, for Time.
+constexpr float kPositionSeconds = 5.f;      // keys held down at once, each looping its place
 
 /** Everything in 0..1, the way the Carciofo reads its pots and CVs. */
 struct Params {
@@ -767,10 +772,13 @@ class Engine {
     while (loop_phase_ >= loop_length_) loop_phase_ -= loop_length_;
   }
 
-  /** Frozen, the loop can start anywhere on the recorded tape: a ring of
-      this many samples that ends at the moment of the freeze. */
+  /** Frozen, the loop can start anywhere in the last kPositionSeconds of
+      recorded tape: a ring of this many samples that ends at the moment of
+      the freeze. */
   double ScrubSpan() const {
-    const double span = tape_.available() - loop_length_ - 128.0;
+    double span = tape_.available() - loop_length_ - 128.0;
+    const double reach = kPositionSeconds * sample_rate_;
+    if (span > reach) span = reach;
     return span > 0.0 ? span : 0.0;
   }
   /** The latest start, the moment of the freeze (nothing is recorded while
@@ -780,7 +788,7 @@ class Engine {
   /** How far back the Tape Explorer puts the frozen loop. The centre is the
       moment of the freeze, to the left it goes back in time, to the right
       forward, round the ring of the tape from its oldest end: the whole
-      travel of the slider is the whole tape once, and both ends meet half
+      travel of the slider is the whole reach once, and both ends meet half
       way back. */
   double ExplorerBack(double span) const {
     if (span <= 0.0) return 0.0;
@@ -1049,13 +1057,14 @@ class Engine {
   }
 
   /** Not frozen, how much further back than the echo the fragments read. At
-      the centre they read with the echo; to the left, older tape, up to all
-      that is recorded (finer near the centre); to the right, fresher, up to
+      the centre they read with the echo; to the left, older tape, up to
+      kPositionSeconds further back (finer near the centre); to the right, fresher, up to
       right behind the record head. The rhythm stays Time's. */
   double ExplorerOffset() const {
     const float e = 2.f * (params_.explorer - 0.5f);
     if (e >= 0.f) return -static_cast<double>(e * delay_);
-    const double most = tape_.available() - delay_ - 0.05 * sample_rate_;
+    double most = tape_.available() - delay_ - 0.05 * sample_rate_;
+    if (most > kPositionSeconds * sample_rate_) most = kPositionSeconds * sample_rate_;
     return most > 0.0 ? e * e * most : 0.0;
   }
 
