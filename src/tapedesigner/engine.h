@@ -29,7 +29,7 @@ namespace tapedesigner {
 
 constexpr float kSampleRate = 48000.f;
 constexpr size_t kTapeLength = 30 * 48000;  // 30 s per channel, 11.5 MB
-constexpr int kMaxFragments = 24;
+constexpr int kMaxFragments = 32;  // S (stereo) takes two per fragment
 constexpr float kPadOverlap = 3.f;  // frozen: fragments at once, at least
 constexpr float kOverlap = 2.f;     // otherwise: back to back, crossfaded
 constexpr int kPatternSteps = 16;
@@ -64,6 +64,10 @@ struct Params {
   // The character pad: when on, the characters blend by how close (pad_x,
   // pad_y) is to each one's point (kPadPoints), instead of Error's zones.
   bool pad = false;
+  // M/S (2026-11-12): false, M, both channels share each fragment's accident;
+  // true, S, each channel has its own: the same fragment (place, length,
+  // interval), worn differently on each track of the tape.
+  bool stereo = false;
   float pad_x = 0.5f, pad_y = 0.27f;  // on Clean
 };
 
@@ -1101,15 +1105,42 @@ class Engine {
     recipe.wow = 0.f;
     recipe.cut_at = recipe.cut_length = 0.f;
     recipe.start = start;
-    float gain = level / overlap;  // Start evens it out by the window's shape
+    const float gain = level / overlap;  // Start evens it out by the window's shape
 
-    // The error pattern decides this fragment's accident.
+    // The error pattern decides this fragment's accident. In S each channel
+    // has its own: the right one takes the step half a pattern away, so the
+    // pattern keeps its pace and the two tracks wear differently.
     const Step step = pattern_[step_];
+    const Step other = pattern_[(step_ + kPatternSteps / 2) % kPatternSteps];
     step_++;
     if (step_ >= kPatternSteps) {
       step_ = 0;
       MutatePattern();
     }
+    if (!params_.stereo) {
+      float g = gain;
+      Wear(step, &recipe, &g, 0);
+      Start(recipe, g, fade, percussive, -1);
+      return recipe.length;
+    }
+    // S: the same fragment, in the same place of the stereo field as in M,
+    // split into its two tracks, each with its own accident. Where neither
+    // has one, it sounds just like M.
+    Recipe right = recipe;
+    float gain_l = gain, gain_r = gain;
+    Wear(step, &recipe, &gain_l, 0);
+    Wear(other, &right, &gain_r, 1);
+    const float pan = random_.Bipolar();
+    Start(recipe, gain_l, fade, percussive, 0, pan);
+    Start(right, gain_r, fade, percussive, 1, pan);
+    return recipe.length;
+  }
+
+  /** What a step of the error pattern does to a fragment. track: 0, or 1
+      for the right channel in S, so each repeats its own last fragment. */
+  void Wear(const Step& step, Recipe* fragment, float* level, int track) {
+    Recipe& recipe = *fragment;
+    float& gain = *level;
     switch (step.accident) {
       case kReverse:
         recipe.speed = -recipe.speed;
@@ -1132,7 +1163,7 @@ class Engine {
         break;
       }
       case kRepeat:
-        if (has_last_) recipe = last_;
+        if (has_last_[track]) recipe = last_[track];
         break;
       case kLength:
         recipe.length *= step.value < 0.5f ? 0.3f : 2.5f;
@@ -1153,14 +1184,14 @@ class Engine {
       default:
         break;
     }
-    last_ = recipe;
-    has_last_ = true;
-
-    Start(recipe, gain, fade, percussive);
-    return recipe.length;
+    last_[track] = recipe;
+    has_last_[track] = true;
   }
 
-  void Start(const Recipe& recipe, float gain, float fade, float percussive) {
+  /** side: -1 both channels, at a random place in the stereo field; 0 or 1,
+      only the left or the right track of a fragment at pan, for S. */
+  void Start(const Recipe& recipe, float gain, float fade, float percussive,
+             int side, float pan = 0.f) {
     // Keep the whole read inside recorded tape: no time travel past the
     // record head (Beads' "light cones").
     const float end_speed =
@@ -1220,12 +1251,15 @@ class Engine {
 
     // Stereo place: a real delay of up to 0.8 ms on the far side, plus a
     // little level difference, so each fragment comes from somewhere.
-    const float pan = random_.Bipolar();
+    if (side < 0) pan = random_.Bipolar();
     const float lag = fabsf(pan) * 0.0008f * sample_rate_;
     f->lag_l = pan > 0.f ? lag : 0.f;
     f->lag_r = pan < 0.f ? lag : 0.f;
     f->gain_l = pan > 0.f ? 1.f - 0.35f * pan : 1.f;
     f->gain_r = pan < 0.f ? 1.f + 0.35f * pan : 1.f;
+    // In S, each track plays on its own channel only.
+    if (side == 0) f->gain_r = 0.f;
+    if (side == 1) f->gain_l = 0.f;
   }
 
   /** A cheap sine for the wow, a parabola per half cycle: sinf for every
@@ -1377,8 +1411,8 @@ class Engine {
   float sync_elapsed_ = 0.f;  // with a clock: since the last fragment...
   float sync_slot_ = 0.f;     // ...and how long its note value is
   bool sync_tick_ = false;    // a clock pulse on the fragments' grid
-  Recipe last_ = {};
-  bool has_last_ = false;
+  Recipe last_[2] = {};  // the last fragment of each track, for repeats
+  bool has_last_[2] = {false, false};
 
   float wobble_phase_ = 0.f, flutter_phase_ = 0.f;
   float feedback_[2] = {0.f, 0.f};
