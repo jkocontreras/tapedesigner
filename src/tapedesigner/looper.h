@@ -68,6 +68,8 @@ class Looper {
   }
 
   bool looping() const { return looping_; }
+  /** Samples per beat Loop is counting with. */
+  float period() const { return period_; }
   /** Beats per minute Loop is counting with. */
   float bpm() const { return 60.f * sample_rate_ / period_; }
 
