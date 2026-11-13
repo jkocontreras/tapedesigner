@@ -73,7 +73,7 @@ struct Params {
   // true, S, each channel has its own: the same fragment (place, length,
   // interval), worn differently on each track of the tape.
   bool stereo = false;
-  float pad_x = 0.5f, pad_y = 0.27f;  // on Clean
+  float pad_x = 0.5f, pad_y = 0.5f;  // the middle (Intensity 0 is clean)
 };
 
 // Accidents a fragment can suffer.
@@ -130,7 +130,7 @@ struct PadPoint {
   float x, y;
 };
 constexpr PadPoint kPadPoints[kNumAlgorithms] = {
-    {0.5f, 0.27f},   // Clean
+    {0.5f, 0.27f},   // Clean: not on the pad since 2026-11-13
     {0.18f, 0.1f},   // Magnetic
     {0.82f, 0.5f},   // Falted
     {0.82f, 0.9f},   // Cutted
@@ -138,7 +138,7 @@ constexpr PadPoint kPadPoints[kNumAlgorithms] = {
     {0.18f, 0.9f},   // Elastic
     {0.82f, 0.1f},   // Twisted
     {0.5f, 0.73f},   // Degraded
-    {0.5f, 0.5f},    // Digital, in the middle, between Clean and Degraded
+    {0.5f, 0.27f},   // Digital, on the middle axis, above Degraded
 };
 constexpr float kPadAspect = 1.4f;
 
@@ -146,15 +146,17 @@ constexpr float kPadAspect = 1.4f;
     a Kaoss Pad: the closer, the more; right on a point it is that character
     alone, and halfway between two it is half and half. */
 inline void PadMix(float x, float y, float* mix) {
+  // Clean is not on the pad (2026-11-13): Intensity at 0 is clean.
   float total = 0.f;
-  for (int i = 0; i < kNumAlgorithms; i++) {
+  mix[kClean] = 0.f;
+  for (int i = 1; i < kNumAlgorithms; i++) {
     const float dx = x - kPadPoints[i].x;
     const float dy = (y - kPadPoints[i].y) * kPadAspect;
     const float d2 = dx * dx + dy * dy;
     mix[i] = 1.f / (d2 * d2 + 1e-5f);
     total += mix[i];
   }
-  for (int i = 0; i < kNumAlgorithms; i++) mix[i] /= total;
+  for (int i = 1; i < kNumAlgorithms; i++) mix[i] /= total;
 }
 
 constexpr float kDriftSemitones = 5.f;  // how far a drift can go, either way
