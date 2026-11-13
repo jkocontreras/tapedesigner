@@ -130,6 +130,27 @@ class Looper {
   }
 
   bool looping() const { return looping_; }
+
+  /** For the screen (JKO, 2026-11-13): while the cassette plays, the side
+      that sounds, whole, and where it is read. */
+  struct Picture {
+    const float* left;
+    const float* right;
+    uint64_t start, span;  // the loop, in samples of the side's buffer
+    double place;          // where it is read, 0..1
+    int side;              // 0 A, 1 B
+  };
+  bool GetPicture(Picture* out) const {
+    if (!looping_ || !on_) return false;
+    const uint64_t span = Span();
+    if (span == 0) return false;
+    const Side& side = side_[current_];
+    double p = fmod(phase_, static_cast<double>(span));
+    if (p < 0.0) p += static_cast<double>(span);
+    *out = Picture{side.buffer[0], side.buffer[1], seam_ + side.length - span,
+                   span, p / static_cast<double>(span), current_};
+    return true;
+  }
   float period() const { return period_; }
   float bpm() const { return 60.f * sample_rate_ / period_; }
 
