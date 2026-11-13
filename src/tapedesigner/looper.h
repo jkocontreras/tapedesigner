@@ -6,16 +6,16 @@
  * reprocesarlo y volver a grabar el buffer": experiments like Alvin Lucier's
  * or degrading tape loops).
  *
- * The output is always being recorded into a ring. Pressing the cassette
- * takes the last whole pulses that sounded (up to 16 beats of the tempo,
- * ending on the last beat before the press) into the side in use, A or B,
- * replacing what it held. While it is on, that recording loops in place of
- * the live input: the effect processes it like any input, Wet and all.
- * Re-record (the circular arrow) waits for the end of the loop and puts what
- * the effect made of the last pass in its place: another generation; the one
- * before is lost. The two sides keep a recording each; switching sides while
- * it is on plays the other one, and an empty side gets a copy of the
- * recording that was playing, like dubbing a cassette.
+ * Like choosing a cassette (JKO, 2026-11-13). The output is always being
+ * recorded into a ring. The cassette button plays the side chosen, A or B,
+ * in place of the live input: the effect processes it like any input, Wet
+ * and all. An empty side first takes the last whole pulses that sounded (up
+ * to 16 beats, ending on the last beat). REC records: while playing, it
+ * waits for the end of the loop and puts what the effect made of the last
+ * pass in its place (another generation; the one before is lost); stopped,
+ * it takes the last pulses that sounded into the side chosen. Switching
+ * sides while playing plays the other one, and an empty side gets a copy of
+ * the recording that was playing, like dubbing a cassette.
  *
  * It always follows the tempo, Clock or not: Beat() is called on every beat
  * of the transport, and with the transport stopped it keeps counting at the
@@ -75,10 +75,23 @@ class Looper {
     wanted_ = side == 1 ? 1 : 0;
   }
 
-  /** The circular arrow: at the end of the loop, what the effect made of
-      the last pass replaces the recording. */
-  void Rerecord() {
-    if (looping_) rerecord_ = true;
+  /** REC. Playing: at the end of the loop, what the effect made of the
+      last pass replaces the recording (a generation). Stopped: the last
+      pulses that sounded go into the side chosen, over what it held. */
+  void Rec() {
+    if (looping_) {
+      rerecord_ = true;
+    } else {
+      Capture(&side_[wanted_]);
+      flash_ = 0.4f * sample_rate_;  // red for a moment
+    }
+  }
+
+  /** For the cassette's colour: 0 stopped, 1 playing (orange), 2 recording
+      (red). */
+  int state() const {
+    if (rerecord_ || rerecord_at_ != kNever || flash_ > 0.f) return 2;
+    return looping_ && on_ ? 1 : 0;
   }
 
   /** A beat of the transport, between blocks. */
@@ -102,6 +115,7 @@ class Looper {
   void Input(float* left, float* right, size_t size) {
     if (!looping_ && on_) Start();
     if (looping_ && wanted_ != current_) Turn();
+    if (flash_ > 0.f) flash_ -= static_cast<float>(size);
     for (size_t i = 0; i < size; i++) {
       Count(i);
       if (on_) {
@@ -186,11 +200,25 @@ class Looper {
     return true;
   }
 
-  /** The press: the last whole pulses that sounded, as many as fit, up to
-      16, into the side in use. */
+  /** The cassette pressed: it plays the side chosen, from the grid. An
+      empty side first takes the last pulses that sounded, so it never plays
+      silence. (Until 2026-11-13 every press recorded over the side, so a
+      side could not be played back without losing it.) */
   void Start() {
     current_ = wanted_;
     Side& side = side_[current_];
+    if (side.pulses == 0 && !Capture(&side)) return;
+    looping_ = true;
+    rerecord_ = false;
+    rerecord_at_ = kNever;
+    // A recording starts on a beat: as far into it as we are past one.
+    phase_ = written_ - beat_at_;
+  }
+
+  /** The last whole pulses that sounded, as many as fit, up to 16, ending on
+      the last beat. */
+  bool Capture(Side* into) {
+    Side& side = *into;
     const uint64_t end = beat_at_;
     int pulses = kMostPulses;
     const uint64_t room = length_ - seam_ - 64;
@@ -200,15 +228,11 @@ class Looper {
       pulses /= 2;
     }
     if (pulses == 1 && !Take(&side, end, static_cast<uint64_t>(period_ + 0.5f))) {
-      return;  // not even a pulse recorded yet
+      return false;  // not even a pulse recorded yet
     }
     side.period = period_;
     side.pulses = pulses;
-    looping_ = true;
-    rerecord_ = false;
-    rerecord_at_ = kNever;
-    // As far past a beat as the press was, so the loop keeps the grid.
-    phase_ = written_ - end;
+    return true;
   }
 
   /** Switching sides while playing: the other one, or, if it is empty, a
@@ -289,6 +313,7 @@ class Looper {
   uint32_t seam_ = 192;
   uint64_t phase_ = 0;
   bool rerecord_ = false;
+  float flash_ = 0.f;  // samples left showing red after a capture
   uint64_t rerecord_at_ = kNever;
 };
 
