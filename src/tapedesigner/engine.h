@@ -33,7 +33,7 @@ constexpr int kMaxFragments = 32;  // S (stereo) takes two per fragment
 constexpr float kPadOverlap = 3.f;  // frozen: fragments at once, at least
 constexpr float kOverlap = 2.f;     // otherwise: back to back, crossfaded
 constexpr int kPatternSteps = 16;
-constexpr int kNumAlgorithms = 8;
+constexpr int kNumAlgorithms = 9;
 constexpr int kMaxTriggers = 32;  // fragments from the keys, waiting to be born
 constexpr int kMaxHeld = 16;
 // How far Position reaches back on the tape, frozen or not (JKO, 2026-11-13:
@@ -113,9 +113,15 @@ constexpr Algorithm kAlgorithms[kNumAlgorithms] = {
     // A destroyed tape, not a crazy granular: no reverse, no x2 or repeats.
     // Abrupt gaps first, then jumps, a deep wow and soft dips.
     {"Degraded", 0.45f, {0, 0, 0, 0, 0, 1.f, 0, 0, 0.8f, 0.4f, 1.5f}},
+    // DIGITAL (2026-11-13), a DAT or a CD rather than tape: the blend's share
+    // of it crushes the repeats (fewer bits, a lower sample rate, see Lofi),
+    // and its accidents are digital: skips (a repeat), stutters (the length,
+    // on the echo), mutes.
+    {"Digital", 0.25f, {0, 0, 0, 0, 0.6f, 0, 0.8f, 0.6f}},
 };
 constexpr int kClean = 0;
-constexpr int kDegraded = kNumAlgorithms - 1;
+constexpr int kDegraded = 7;
+constexpr int kDigital = 8;
 
 /** Where each character sits on the plugin's pad, 0..1 from the top left:
     six round the edges and two in the middle, Clean above and Degraded
@@ -132,6 +138,7 @@ constexpr PadPoint kPadPoints[kNumAlgorithms] = {
     {0.18f, 0.9f},   // Elastic
     {0.82f, 0.1f},   // Twisted
     {0.5f, 0.73f},   // Degraded
+    {0.5f, 0.5f},    // Digital, in the middle, between Clean and Degraded
 };
 constexpr float kPadAspect = 1.4f;
 
@@ -300,11 +307,14 @@ class Lofi {
   void Init(float sample_rate, uint32_t seed) {
     sample_rate_ = sample_rate;
     random_.Seed(seed);
-    Set(0.f);
+    Set(0.f, 0.f, 0.f);
   }
 
-  /** Once per block. */
-  void Set(float tape) {
+  /** Once per block. tape: the filters, the body of the tape (Tape). noise:
+      hiss and crackles (Degraded's share, since 2026-11-13; it was Tape's).
+      crush: fewer bits and a lower sample rate (Digital's share; it was
+      Tape's from 40 %). */
+  void Set(float tape, float noise, float crush) {
     auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
     auto ramp = [](float x, float lo, float hi) {
       return x <= lo ? 0.f : (x >= hi ? 1.f : (x - lo) / (hi - lo));
@@ -321,17 +331,15 @@ class Lofi {
     lp_coeff_ = 1.f - expf(-TWOPI_F * lp / sample_rate_);
     hp_coeff_ = hp > 0.f ? 1.f - expf(-TWOPI_F * hp / sample_rate_) : 0.f;
 
-    float rate = worn > 0.f ? 48000.f * powf(12000.f / 48000.f, worn)
-                            : sample_rate_;
-    rate = lerp(rate, 8000.f, record);
+    // Digital: 48 kHz and 16 bits down to 6 kHz and 6 bits.
+    const float rate = crush > 0.f ? 48000.f * powf(6000.f / 48000.f, crush)
+                                   : sample_rate_;
     hold_increment_ = rate >= sample_rate_ ? 0.f : rate / sample_rate_;
-
-    float bits = worn > 0.f ? lerp(12.f, 8.f, worn) : 0.f;
-    if (record > 0.f) bits = lerp(8.f, 6.f, record);
+    const float bits = crush > 0.f ? lerp(16.f, 6.f, crush) : 0.f;
     steps_ = bits > 0.f ? exp2f(bits - 1.f) : 0.f;
 
-    hiss_ = 0.004f * ramp(tape, 0.3f, 1.f) * ramp(tape, 0.3f, 1.f);
-    crackle_rate_ = 12.f * record / sample_rate_;  // up to 12 per second
+    hiss_ = 0.004f * noise * noise;
+    crackle_rate_ = 12.f * noise / sample_rate_;  // up to 12 per second
   }
 
   /** envelope: how much repeat is sounding, 0..1, gates hiss and crackles.
@@ -411,6 +419,7 @@ class Engine {
 
     wobble_phase_ = flutter_phase_ = 0.f;
     feedback_[0] = feedback_[1] = 0.f;
+    dc_[0] = dc_[1] = 0.f;
     lofi_out_.Init(sample_rate_, 0x6c6f6669u);
     lofi_feedback_.Init(sample_rate_, 0x74617065u);
     wet_envelope_ = 0.f;
@@ -545,11 +554,19 @@ class Engine {
     if (delay_target > max_delay && max_delay > 48.f) delay_target = max_delay;
     target_delay_ = delay_target;
 
-    const float feedback = params_.sustain;
+    // Just under 1 at the top: at 100 % it fades very slowly instead of
+    // building up (infinite is Freeze's).
+    const float feedback = 0.98f * params_.sustain;
     const float tape = params_.tape;
     const float drive = 1.f + 2.5f * tape;
-    lofi_out_.Set(tape);
-    lofi_feedback_.Set(tape);
+    // The pad is a general layer: Degraded brings the noise, Digital the
+    // crush, more with Intensity.
+    const float more = 0.5f + 0.5f * params_.chaos;
+    const float noise = fminf(1.f, mix_[kDegraded] * more);
+    const float crush = fminf(1.f, mix_[kDigital] * more);
+    lofi_out_.Set(tape, noise, crush);
+    lofi_feedback_.Set(tape, 0.f, crush);
+    const float dc = 1.f - expf(-TWOPI_F * 20.f / sample_rate_);
     const float ms = 0.001f * sample_rate_;
     const float wobble_depth = (0.2f + 1.6f * tape) * ms;  // 0.2 to 1.8 ms
     const float flutter_depth = 0.12f * tape * ms;
@@ -652,6 +669,12 @@ class Engine {
         }
         // Each pass goes through the tape again: a copy of a copy.
         lofi_feedback_.Process(&feedback_[0], &feedback_[1], 0.f, false);
+        // A 20 Hz high-pass, always: the DC and rumble of an input never
+        // build up in the loop.
+        for (int c = 0; c < 2; c++) {
+          dc_[c] += dc * (feedback_[c] - dc_[c]);
+          feedback_[c] -= dc_[c];
+        }
         for (int c = 0; c < 2; c++) {
           feedback_[c] = daisysp::SoftClip(feedback_[c] * drive) / drive;
         }
@@ -947,7 +970,7 @@ class Engine {
         // A window shorter than the loop sits in its middle; a longer one,
         // for long fragments, reaches back from the end of the loop into
         // older tape.
-        const double at = FrozenPoint(window);
+        const double at = FrozenPoint(window * SpreadPlace());
         const float length = Born() ? Spawn(at, 1.f, overlap, fade)
                                     : FragmentSeconds(params_.fragments, true) * sample_rate_;
         stream_next_ = fmaxf(12.f, length / overlap);
@@ -1021,6 +1044,10 @@ class Engine {
   /** A random point to read from in a window of the frozen loop. A window
       shorter than the loop sits in its middle; a longer one, for long
       fragments, reaches back from the end of the loop into older tape. */
+  /** Frozen, Spread also opens where the fragments read: at 0 all from one
+      point (a repeat, like a buffer repeat); from half way as it always was. */
+  float SpreadPlace() const { return fminf(1.f, 2.f * params_.spread); }
+
   double FrozenPoint(float window) {
     const float most = static_cast<float>(tape_.available()) * 0.5f;
     if (window > most) window = most;
@@ -1056,7 +1083,7 @@ class Engine {
     sync_slot_ = slot;
     sync_elapsed_ = 0.f;
     if (!Born()) return;
-    const double at = frozen_ ? FrozenPoint(fmaxf(4.f * slot, 0.01f * sample_rate_))
+    const double at = frozen_ ? FrozenPoint(fmaxf(4.f * slot, 0.01f * sample_rate_) * SpreadPlace())
                               : LivePoint();
     Spawn(at, 1.f, 1.f, 0.5f, slot, 0.3f);
   }
@@ -1618,6 +1645,7 @@ class Engine {
 
   float wobble_phase_ = 0.f, flutter_phase_ = 0.f;
   float feedback_[2] = {0.f, 0.f};
+  float dc_[2] = {0.f, 0.f};  // the feedback's DC filter
   float wow_phase_ = 0.f;
   Lofi lofi_out_, lofi_feedback_;
   float wet_envelope_ = 0.f;
