@@ -75,6 +75,17 @@ class Looper {
     wanted_ = side == 1 ? 1 : 0;
   }
 
+  /** Pitch: the cassette's playback speed, in semitones (JKO, 2026-11-13:
+      "una perilla Pitch asociada a la velocidad de reproducción"). Like a
+      tape motor: up is faster and higher, the loop shorter; down, slower and
+      lower. It glides, with the motor's inertia, so a hand, an LFO, MIDI or
+      CV moving it sounds like tape. At 0 it is in time with Live. */
+  void SetPitch(float semitones) {
+    if (semitones < -12.f) semitones = -12.f;
+    if (semitones > 12.f) semitones = 12.f;
+    speed_target_ = exp2f(semitones / 12.f);
+  }
+
   /** REC. Playing: at the end of the loop, what the effect made of the
       last pass replaces the recording (a generation). Stopped: the last
       pulses that sounded go into the side chosen, over what it held. */
@@ -117,8 +128,10 @@ class Looper {
     if (!looping_ && on_) Start();
     if (looping_ && wanted_ != current_) Turn();
     if (flash_ > 0.f) flash_ -= static_cast<float>(size);
+    const float inertia = 1.f - expf(-1.f / (0.08f * sample_rate_));
     for (size_t i = 0; i < size; i++) {
       Count(i);
+      speed_ += (speed_target_ - speed_) * inertia;
       if (on_ && looping_) {  // waiting on an empty side: still live
         mix_ = fminf(1.f, mix_ + fade_step_);
       } else if (mix_ > 0.f) {
@@ -130,14 +143,22 @@ class Looper {
       if (span == 0) {
         loop[0] = loop[1] = 0.f;
       } else {
-        // The end of a pass: a re-recording happens here.
-        if (rerecord_ && phase_ > 0 && phase_ % span == 0) {
-          rerecord_ = false;
-          rerecord_at_ = written_ + i;
+        const double p = fmod(phase_, static_cast<double>(span));
+        // The end of a pass, when the loop comes round: a re-recording
+        // happens here, of a whole pass, however long the speed made it.
+        if (p < last_p_) {
+          if (rerecord_ && passing_) {
+            rerecord_ = false;
+            rerecord_at_ = written_ + i;
+            pass_length_ = written_ + i - pass_from_;
+          }
+          pass_from_ = written_ + i;
+          passing_ = true;
         }
-        Read(span, loop);
+        last_p_ = p;
+        Read(span, p, loop);
       }
-      phase_++;
+      phase_ += speed_;
       // An equal power fade between the live input and the loop.
       const float a = sinf(1.5707963f * mix_);
       const float b = cosf(1.5707963f * mix_);
@@ -154,7 +175,7 @@ class Looper {
       // The pass ended right before this sample: it is all in the ring.
       if (written_ == rerecord_at_) {
         rerecord_at_ = kNever;
-        TakeAgain();
+        TakeAgain(size - i);
       }
       const size_t at = written_ % length_;
       ring_[0][at] = left[i];
@@ -211,8 +232,10 @@ class Looper {
     looping_ = true;
     rerecord_ = false;
     rerecord_at_ = kNever;
+    passing_ = false;  // a re-recording waits for a whole pass
+    last_p_ = 0.0;
     // A recording starts on a beat: as far into it as we are past one.
-    phase_ = written_ - beat_at_;
+    phase_ = static_cast<double>(written_ - beat_at_);
   }
 
   /** The last whole pulses that sounded, as many as fit, up to 16, ending on
@@ -252,18 +275,30 @@ class Looper {
     current_ = wanted_;
     rerecord_ = false;
     rerecord_at_ = kNever;
+    passing_ = false;
   }
 
-  /** Re-record: the pass that just ended, as the effect made it. */
-  void TakeAgain() {
+  /** Re-record: the pass that just ended, as the effect made it, as long
+      as it took to play: at another speed the new recording keeps that
+      pitch and that length, with the same number of pulses. ahead: samples
+      the loop already played past the end of the pass. */
+  void TakeAgain(size_t ahead) {
     Side& side = side_[current_];
     const uint64_t span = Span();
     if (span == 0) return;
-    if (Take(&side, written_, span)) {
-      side.pulses = static_cast<int>(span / side.period + 0.5f);
-      if (side.pulses < 1) side.pulses = 1;
-      side.length = span;
-      // The phase goes on: the new recording lines up with the old one.
+    int pulses = pulses_ < side.pulses ? pulses_ : side.pulses;
+    if (pulses < 1) pulses = 1;
+    uint64_t length = pass_length_;
+    const uint64_t room = length_ - seam_ - 64;
+    if (length > room) length = room;
+    if (length < 64) return;
+    if (Take(&side, written_, length)) {
+      side.pulses = pulses;
+      side.period = static_cast<float>(length) / pulses;
+      side.length = length;
+      // The new recording starts where the pass ended.
+      phase_ = static_cast<double>(ahead) * speed_;
+      last_p_ = 0.0;
     }
   }
 
@@ -277,21 +312,30 @@ class Looper {
     return span < 64 ? 0 : span;
   }
 
-  void Read(uint64_t span, float* out) const {
+  /** A sample of the side at a position between samples. */
+  float At(const Side& side, int c, double at, uint64_t start, uint64_t span) const {
+    const uint64_t i = static_cast<uint64_t>(at);
+    const float f = static_cast<float>(at - static_cast<double>(i));
+    // Past the end of the loop it goes on from its start.
+    const uint64_t j = i + 1 >= start + span ? start : i + 1;
+    return side.buffer[c][i] * (1.f - f) + side.buffer[c][j] * f;
+  }
+
+  void Read(uint64_t span, double p, float* out) const {
     const Side& side = side_[current_];
     // The last span samples of the recording, after the lead-in.
     const uint64_t start = seam_ + side.length - span;
-    const uint64_t p = phase_ % span;
-    out[0] = side.buffer[0][start + p];
-    out[1] = side.buffer[1][start + p];
+    const double at = static_cast<double>(start) + p;
+    out[0] = At(side, 0, at, start, span);
+    out[1] = At(side, 1, at, start, span);
     // The seam: the end of the loop fades into what came right before its
     // start, which flows into the start itself.
     if (p + seam_ >= span) {
-      const float w = static_cast<float>(p + seam_ - span) / seam_;
-      const uint64_t before = start - (span - p);
+      const float w = static_cast<float>((p + seam_ - span) / seam_);
+      const double before = static_cast<double>(start) - (span - p);
       const float a = sinf(1.5707963f * w), b = cosf(1.5707963f * w);
-      out[0] = b * out[0] + a * side.buffer[0][before];
-      out[1] = b * out[1] + a * side.buffer[1][before];
+      out[0] = b * out[0] + a * At(side, 0, before, start, span);
+      out[1] = b * out[1] + a * At(side, 1, before, start, span);
     }
   }
 
@@ -311,7 +355,11 @@ class Looper {
   int pulses_ = 4;
   float mix_ = 0.f, fade_step_ = 0.f;
   uint32_t seam_ = 192;
-  uint64_t phase_ = 0;
+  double phase_ = 0.0;       // where it plays, in samples of the recording
+  float speed_ = 1.f, speed_target_ = 1.f;  // Pitch, gliding
+  double last_p_ = 0.0;      // the place in the loop a sample ago
+  bool passing_ = false;     // a whole pass has started since playing
+  uint64_t pass_from_ = 0, pass_length_ = 0;  // on the ring, the pass
   bool rerecord_ = false;
   float flash_ = 0.f;  // samples left showing red after a capture
   uint64_t rerecord_at_ = kNever;
