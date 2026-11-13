@@ -75,15 +75,25 @@ class Looper {
     wanted_ = side == 1 ? 1 : 0;
   }
 
-  /** Pitch: the cassette's playback speed, in semitones (JKO, 2026-11-13:
-      "una perilla Pitch asociada a la velocidad de reproducción"). Like a
-      tape motor: up is faster and higher, the loop shorter; down, slower and
-      lower. It glides, with the motor's inertia, so a hand, an LFO, MIDI or
-      CV moving it sounds like tape. At 0 it is in time with Live. */
-  void SetPitch(float semitones) {
-    if (semitones < -12.f) semitones = -12.f;
-    if (semitones > 12.f) semitones = 12.f;
-    speed_target_ = exp2f(semitones / 12.f);
+  /** Pitch: the cassette's playback speed, like Morphagene's Vari-Speed
+      (JKO, 2026-11-13). knob -1..1: the middle stops the tape; to the right
+      it runs forward, faster and faster, normal (x1, in time with Live) at
+      half way and twice as fast (+12) at the end; to the left the same,
+      backwards. Left anywhere, the tape keeps running at that speed. It
+      glides with the motor's inertia, so a hand, an LFO, MIDI or CV moving
+      it sounds like tape. */
+  void SetVarispeed(float knob) {
+    speed_target_ = Varispeed(knob);
+  }
+
+  /** The speed for a position of the knob: x1 is caught a little either
+      way, so it can be found by hand and stays in time. */
+  static float Varispeed(float knob) {
+    if (knob < -1.f) knob = -1.f;
+    if (knob > 1.f) knob = 1.f;
+    float speed = 2.f * knob;
+    if (fabsf(fabsf(speed) - 1.f) < 0.03f) speed = speed > 0.f ? 1.f : -1.f;
+    return speed;
   }
 
   /** REC. Playing: at the end of the loop, what the effect made of the
@@ -143,10 +153,12 @@ class Looper {
       if (span == 0) {
         loop[0] = loop[1] = 0.f;
       } else {
-        const double p = fmod(phase_, static_cast<double>(span));
-        // The end of a pass, when the loop comes round: a re-recording
-        // happens here, of a whole pass, however long the speed made it.
-        if (p < last_p_) {
+        double p = fmod(phase_, static_cast<double>(span));
+        if (p < 0.0) p += static_cast<double>(span);  // backwards
+        // The end of a pass, when the loop comes round (either way): a
+        // re-recording happens here, of a whole pass, however long the speed
+        // made it.
+        if (fabs(p - last_p_) > 0.5 * static_cast<double>(span)) {
           if (rerecord_ && passing_) {
             rerecord_ = false;
             rerecord_at_ = written_ + i;
@@ -157,6 +169,12 @@ class Looper {
         }
         last_p_ = p;
         Read(span, p, loop);
+        // A tape that slows down fades out, as a head reads less the slower
+        // it goes: stopped, silence.
+        float level = fminf(1.f, fabsf(speed_) / 0.12f);
+        level *= level;
+        loop[0] *= level;
+        loop[1] *= level;
       }
       phase_ += speed_;
       // An equal power fade between the live input and the loop.
