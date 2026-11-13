@@ -561,7 +561,7 @@ class Engine {
     const float drive = 1.f + 2.5f * tape;
     // The pad is a general layer: Degraded brings the noise, Digital the
     // crush, more with Intensity.
-    const float more = 0.5f + 0.5f * params_.chaos;
+    const float more = params_.chaos;  // Intensity 0: none
     const float noise = fminf(1.f, mix_[kDegraded] * more);
     const float crush = fminf(1.f, mix_[kDigital] * more);
     lofi_out_.Set(tape, noise, crush);
@@ -1416,10 +1416,14 @@ class Engine {
     return now;
   }
 
+  /** How many steps fail. The pad picks the character, Intensity how much
+      of it: at 0 nothing fails, clean whatever the pad says (JKO,
+      2026-11-13: "Intensity 0 para mí es Clean"); all the way, the
+      character's own density plus up to 65 % more (as Intensity at 100 %
+      always was). Clean stays clean. */
   float Density(float chaos) const {
-    if (density_ <= 0.f) return 0.f;  // Clean stays clean
-    // CV2 adds chaos to all but the share of Clean.
-    return fminf(1.f, density_ + 0.65f * chaos * (1.f - mix_[kClean]));
+    if (density_ <= 0.f) return 0.f;
+    return fminf(1.f, chaos * (density_ + 0.65f * (1.f - mix_[kClean])));
   }
 
   void GeneratePattern(float) {
