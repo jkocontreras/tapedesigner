@@ -617,6 +617,9 @@ class Engine {
         echo[0] = tape_.Read(0, at);
         echo[1] = tape_.Read(1, at);
       }
+      // The pad on the echo too: each repetition can have an accident, like
+      // a fragment. With Sustain it is recorded again, so it builds up.
+      WearEcho(wobble, echo);
 
       // Fragments.
       ProcessBirths();
@@ -829,7 +832,10 @@ class Engine {
     // Down quickly, back up gently once the pot rests.
     drag_gain_ += (duck - drag_gain_) * (duck < drag_gain_ ? 0.01f : 0.0005f);
     loop_phase_ += 1.f;
-    if (loop_phase_ >= loop_length_) loop_phase_ -= loop_length_;
+    if (loop_phase_ >= loop_length_) {
+      loop_phase_ -= loop_length_;
+      loop_wrapped_ = true;  // a new pass of the echo, for its accidents
+    }
     const double at = loop_start_ + loop_phase_ - wobble;
     const float fade = fminf(0.005f * sample_rate_, loop_length_ * 0.25f);
     const float into_fade = loop_phase_ - (loop_length_ - fade);
@@ -1380,16 +1386,190 @@ class Engine {
   void GeneratePattern(float chaos) {
     const float density = Density(chaos);
     for (auto& step : pattern_) step = NewStep(density);
+    for (auto& step : echo_pattern_) step = NewStep(density);
   }
 
   /** A living loop: every time round a few steps change. CV2 makes it many
       more, and more of them accidents. */
-  void MutatePattern() {
+  void MutatePattern() { Mutate(pattern_); }
+  void Mutate(Step* pattern) {
     const float chaos = params_.chaos;
     const float rate = 0.04f + 0.57f * chaos;
     const float density = Density(chaos);
-    for (auto& step : pattern_) {
-      if (random_.Uniform() < rate) step = NewStep(density);
+    for (int i = 0; i < kPatternSteps; i++) {
+      if (random_.Uniform() < rate) pattern[i] = NewStep(density);
+    }
+  }
+
+  // --- The echo's accidents (2026-11-13) -----------------------------------
+  // The pad is a general layer of accidents, like Tape is of wear: on the
+  // fragments and on the echo. The echo has no fragments, so each repetition
+  // (each pass of Time, or of the frozen loop) is one: it takes a step of its
+  // own pattern, of the same character, and suffers it whole, fading in and
+  // out of it in a few milliseconds. In LR each channel takes its own step.
+  // Below 50 ms (micro) the repetitions are too short: no accidents there.
+
+  struct EchoWear {
+    Accident type;
+    double offset;   // where it reads, from where the echo would
+    double moved;    // how far its own speed has taken it so far
+    float speed;     // tape samples per sample: -1 reverse, 2, 0.5
+    float ratio;     // drift: the speed it glides to by the end of the pass
+    float gain;      // dip and dropout
+    float cut_from, cut_to;  // the gap, as shares of the pass
+    float stutter;   // length: it repeats its first this many samples
+    float wow, wow_rate;     // depth in samples, cycles per sample
+  };
+
+  bool EchoMoves(const EchoWear& e) const {
+    return e.type == kReverse || e.type == kSpeed || e.type == kDrift ||
+           e.type == kJump || e.type == kRepeat || e.type == kLength ||
+           e.type == kWow;
+  }
+
+  void SetWear(EchoWear* wear, const Step& step) {
+    EchoWear& e = *wear;
+    e = EchoWear{};
+    e.type = step.accident;
+    e.speed = e.ratio = 1.f;
+    e.gain = 1.f;
+    const float len = echo_len_;
+    switch (step.accident) {
+      case kReverse:
+        e.speed = -1.f;
+        // From the end of the stretch it would play, backwards.
+        e.offset = frozen_ ? len : len - 64.f;
+        break;
+      case kSpeed:
+        e.speed = step.value < 0.5f ? 2.f : 0.5f;
+        break;
+      case kDrift:
+        e.ratio = exp2f((step.value * 2.f - 1.f) * kDriftSemitones / 12.f);
+        break;
+      case kDropout:
+        e.gain = step.value < 0.6f ? 0.f : 0.2f;
+        break;
+      case kDip:
+        e.gain = 0.35f + 0.35f * step.value;
+        break;
+      case kJump: {
+        const double span = fmin(4.0 * sample_rate_,
+                                 tape_.available() - delay_ - len - 256.0);
+        if (span > 0.0) e.offset = -random_.Uniform() * span;
+        else e.type = kNone;
+        break;
+      }
+      case kRepeat:
+        e.offset = -len;  // the repetition before, again
+        break;
+      case kLength:
+        e.stutter = len * (step.value < 0.5f ? 0.3f : 0.5f);
+        break;
+      case kWow: {
+        const float cents = (18.f + 30.f * params_.chaos) *
+                            (0.6f + 0.4f * step.value) * (1.f + deep_wow_);
+        const float seconds = len / sample_rate_;
+        const float hz = fminf(6.f, fmaxf(0.7f, 1.5f / seconds));
+        e.wow_rate = hz / sample_rate_;
+        e.wow = cents * 0.000578f * sample_rate_ / (6.2831853f * hz);
+        break;
+      }
+      case kCut:
+        e.cut_from = 0.1f + 0.6f * random_.Uniform();
+        e.cut_to = e.cut_from + 0.08f + 0.25f * step.value;
+        break;
+      default:
+        e.type = kNone;
+        break;
+    }
+  }
+
+  void StartEchoPass() {
+    echo_len_ = frozen_ ? loop_length_ : delay_;
+    echo_pos_ = frozen_ ? loop_phase_ : 0.f;
+    const Step step = echo_pattern_[echo_step_];
+    const Step other = echo_pattern_[(echo_step_ + kPatternSteps / 2) % kPatternSteps];
+    echo_step_++;
+    if (echo_step_ >= kPatternSteps) {
+      echo_step_ = 0;
+      Mutate(echo_pattern_);
+    }
+    if (echo_len_ < 0.05f * sample_rate_) {  // micro: none
+      wear_[0].type = wear_[1].type = kNone;
+      return;
+    }
+    SetWear(&wear_[0], step);
+    if (params_.stereo) {
+      SetWear(&wear_[1], other);
+    } else {
+      wear_[1] = wear_[0];
+    }
+  }
+
+  void WearEcho(float wobble, float* echo) {
+    // Passes: each pass of Time, or each time round the frozen loop.
+    if (frozen_ != echo_frozen_) {
+      echo_frozen_ = frozen_;
+      loop_wrapped_ = false;
+      StartEchoPass();
+    } else if (frozen_) {
+      if (loop_wrapped_) {
+        loop_wrapped_ = false;
+        StartEchoPass();
+      } else {
+        echo_pos_ = loop_phase_;
+      }
+    } else {
+      echo_pos_ += 1.f;
+      if (echo_pos_ >= echo_len_) StartEchoPass();
+    }
+    if (wear_[0].type == kNone && wear_[1].type == kNone) return;
+    const float len = echo_len_;
+    const float p = echo_pos_;
+    // In and out of the accident in up to 5 ms.
+    const float fade = fmaxf(1.f, fminf(0.005f * sample_rate_, 0.25f * len));
+    const float w = fmaxf(0.f, fminf(1.f, fminf(p / fade, (len - p) / fade)));
+    const double base = frozen_ ? loop_start_ + loop_phase_ - wobble
+                                : tape_.head() - delay_ - wobble;
+    const double newest = tape_.head() - 64.0;
+    for (int c = 0; c < 2; c++) {
+      EchoWear& e = wear_[c];
+      if (e.type == kNone) continue;
+      // Where both channels share one, the right one follows the left.
+      if (c == 1 && !params_.stereo) e.moved = wear_[0].moved;
+      float gain = 1.f - (1.f - e.gain) * w;
+      if (e.cut_to > e.cut_from) {
+        const float share = p / len;
+        const float ramp = 0.0005f * sample_rate_ / len;
+        const float into = fminf(share - e.cut_from, e.cut_to - share);
+        if (into > 0.f) gain *= into < ramp ? 1.f - into / ramp : 0.f;
+      }
+      if (EchoMoves(e)) {
+        float speed = e.speed;
+        if (e.type == kDrift) speed = 1.f + (e.ratio - 1.f) * p / len;
+        if (c == 0 || params_.stereo) e.moved += speed - 1.f;
+        double off = e.offset + e.moved;
+        float stutter_gain = 1.f;
+        if (e.type == kLength && e.stutter > 1.f) {
+          const float q = fmodf(p, e.stutter);
+          off = q - p;
+          const float r = fmaxf(1.f, fminf(0.0015f * sample_rate_, 0.25f * e.stutter));
+          stutter_gain = fmaxf(0.f, fminf(1.f, fminf(q / r, (e.stutter - q) / r)));
+        }
+        if (e.type == kWow) {
+          off += e.wow * sinf(6.2831853f * e.wow_rate * p);
+        }
+        double at = base + off;
+        if (frozen_ && e.type != kJump && loop_length_ > 1.f) {
+          double rel = fmod(at - loop_start_, static_cast<double>(loop_length_));
+          if (rel < 0.0) rel += loop_length_;
+          at = loop_start_ + rel;
+        }
+        if (at > newest) at = newest;
+        const float a = tape_.Read(c, at) * stutter_gain;
+        echo[c] = echo[c] * (1.f - w) + a * w;
+      }
+      echo[c] *= gain;
     }
   }
 
@@ -1455,6 +1635,11 @@ class Engine {
   float deep_wow_ = 0.f;  // share of the wow that comes from Degraded
   int step_ = 0;
   Step pattern_[kPatternSteps] = {};
+  Step echo_pattern_[kPatternSteps] = {};  // the echo's own, one step a pass
+  int echo_step_ = 0;
+  EchoWear wear_[2] = {};
+  float echo_pos_ = 0.f, echo_len_ = 1.f;
+  bool echo_frozen_ = false, loop_wrapped_ = false;
 };
 
 /** LED colour, shared by firmware and simulator. The colour is the layer
