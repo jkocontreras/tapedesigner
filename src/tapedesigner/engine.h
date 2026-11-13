@@ -1407,7 +1407,9 @@ class Engine {
   // (each pass of Time, or of the frozen loop) is one: it takes a step of its
   // own pattern, of the same character, and suffers it whole, fading in and
   // out of it in a few milliseconds. In LR each channel takes its own step.
-  // Below 50 ms (micro) the repetitions are too short: no accidents there.
+  // Below 50 ms (micro) the repetitions are too short to have one each, so
+  // they are grouped into passes of about 100 ms: with Time at its minimum
+  // the echo is nearly the direct sound, and the pad breaks it in line.
 
   struct EchoWear {
     Accident type;
@@ -1437,14 +1439,18 @@ class Engine {
     switch (step.accident) {
       case kReverse:
         e.speed = -1.f;
-        // From the end of the stretch it would play, backwards.
-        e.offset = frozen_ ? len : len - 64.f;
+        // Backwards from the newest tape at the start of the pass.
+        e.offset = frozen_ ? len : delay_ - 64.f;
         break;
       case kSpeed:
         e.speed = step.value < 0.5f ? 2.f : 0.5f;
+        // Faster than the tape is written: start far enough back that it
+        // never reads past the record head (grouped micro passes).
+        if (e.speed > 1.f && !frozen_) e.offset = fminf(0.f, delay_ - len) - 64.f;
         break;
       case kDrift:
         e.ratio = exp2f((step.value * 2.f - 1.f) * kDriftSemitones / 12.f);
+        if (e.ratio > 1.f && !frozen_) e.offset = fminf(0.f, delay_ - len) - 64.f;
         break;
       case kDropout:
         e.gain = step.value < 0.6f ? 0.f : 0.2f;
@@ -1484,19 +1490,28 @@ class Engine {
     }
   }
 
+  /** The shortest pass: 100 ms when Time is micro, so passes are grouped. */
+  float MinEchoPass() const {
+    const float unit = frozen_ ? loop_length_ : delay_;
+    return unit < 0.05f * sample_rate_ ? 0.1f * sample_rate_ : 0.f;
+  }
+
   void StartEchoPass() {
-    echo_len_ = frozen_ ? loop_length_ : delay_;
-    echo_pos_ = frozen_ ? loop_phase_ : 0.f;
+    const float least = MinEchoPass();
+    if (frozen_) {
+      // Whole times round the loop.
+      const float rounds = least > 0.f ? ceilf(least / loop_length_) : 1.f;
+      echo_len_ = rounds * loop_length_;
+    } else {
+      echo_len_ = fmaxf(delay_, least);
+    }
+    echo_pos_ = 0.f;
     const Step step = echo_pattern_[echo_step_];
     const Step other = echo_pattern_[(echo_step_ + kPatternSteps / 2) % kPatternSteps];
     echo_step_++;
     if (echo_step_ >= kPatternSteps) {
       echo_step_ = 0;
       Mutate(echo_pattern_);
-    }
-    if (echo_len_ < 0.05f * sample_rate_) {  // micro: none
-      wear_[0].type = wear_[1].type = kNone;
-      return;
     }
     SetWear(&wear_[0], step);
     if (params_.stereo) {
@@ -1513,12 +1528,11 @@ class Engine {
       loop_wrapped_ = false;
       StartEchoPass();
     } else if (frozen_) {
-      if (loop_wrapped_) {
-        loop_wrapped_ = false;
-        StartEchoPass();
-      } else {
-        echo_pos_ = loop_phase_;
-      }
+      // A new pass when the loop comes round, once the pass is long enough.
+      echo_pos_ += 1.f;
+      const bool due = loop_wrapped_ && echo_pos_ >= MinEchoPass();
+      loop_wrapped_ = false;
+      if (due) StartEchoPass();
     } else {
       echo_pos_ += 1.f;
       if (echo_pos_ >= echo_len_) StartEchoPass();
