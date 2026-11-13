@@ -15,10 +15,10 @@
  * the Daisy, plain static arrays on the desktop.
  *
  * It is a delay. One tape records the input plus the clean echo fed back
- * (Sustain), without pause. The clean echo repeats at the delay time; the
+ * (Feedback), without pause. The clean echo repeats at the delay time; the
  * fragments chop those same repeats into short read heads, each with its own
  * window, length, speed (pitch, tape style), stereo place and tape accident,
- * all fixed when the fragment is born. Grano blends the two. Only the clean
+ * all fixed when the fragment is born. Balance blends the two. Only the clean
  * echo feeds back, so the repeats die away like a tape delay's and the loop
  * can never grow by itself.
  *
@@ -44,36 +44,33 @@ constexpr float kPositionSeconds = 5.f;      // keys held down at once, each loo
 
 /** Everything in 0..1, the way the Carciofo reads its pots and CVs. */
 struct Params {
-  // Main layer, the delay.
-  float time = 0.6f;     // P1: first third micro, the rest tape delay
-  float sustain = 0.4f;  // P2: feedback, how long the repeats last
-  float tape = 0.3f;     // P3: healthy tape -> worn cassette -> old record
-  float mix = 0.6f;      // P4: equal power, 50/50 at 75 %
-  // Shift layer, the grains.
+  // The delay. On the module: layer 1 (and Tape Sat. on layer 2).
+  float time = 0.6f;      // first third micro, the rest tape delay
+  float feedback = 0.4f;  // how long the repeats last
+  float tape_sat = 0.3f;  // body and wear: healthy tape -> worn -> old record
+  float wet = 0.6f;       // dry against effect, equal power, 50/50 at 75 %
+  float balance = 0.5f;   // echo <-> fragments
+  // The fragments.
   float fragments = 0.4f;  // length zone, from micro to phrase
-  float voices = 0.5f;     // octave pool, clean at noon
-  float error = 0.f;       // character, one at a time in fixed zones
-  float grano = 0.5f;      // clean echo <-> chopped echo
-  // CV2, the chaos of the character: Intensity in the plugin.
-  float chaos = 0.f;
-  bool freeze = false;
-  // Only in the plugin for now; the module gets its own, simpler version
-  // later, the hardware has no room for all of it.
-  float pitch = 0.f;     // every fragment, in semitones, on top of Voices
-  float explorer = 0.5f;  // Tape Explorer: where on the tape, 0.5 is as usual
-  float spread = 0.5f;    // how much the fragment lengths vary, 0 not at all
-  // How many fragments are born by themselves, with the grid: 1 as always,
-  // 0 none, so only the keys (Trigger) make them. In between, each birth on
-  // the grid happens with this chance.
+  float intervals = 0.5f;  // intervals the fragments draw, none at noon
+  float position = 0.5f;   // where on the tape they read, 0.5 with the echo
+  float spread = 0.5f;     // how much they vary, 0 not at all
+  // How many fragments are born by themselves, with the grid: 1 all, 0 none,
+  // so only the keys (Trigger, Hold) make them; in between, by chance.
   float density = 1.f;
-  // The character pad: when on, the characters blend by how close (pad_x,
-  // pad_y) is to each one's point (kPadPoints), instead of Error's zones.
+  float pitch = 0.f;  // every fragment, in semitones (the module's; Max: 0)
+  bool freeze = false;
+  // The accidents: which (the pad, or the module's character pot) and how
+  // many (accidents, 0 clean).
+  float accidents = 0.f;
+  float character = 0.f;  // the module: one character at a time, in zones
+  // The pad: the characters blend by how close (pad_x, pad_y) is to each
+  // one's point (kPadPoints), instead of the character pot's zones.
   bool pad = false;
-  // M/S (2026-11-12): false, M, both channels share each fragment's accident;
-  // true, S, each channel has its own: the same fragment (place, length,
-  // interval), worn differently on each track of the tape.
+  float pad_x = 0.5f, pad_y = 0.5f;
+  // M / LR: false, both channels share each accident; true, each has its own:
+  // the same fragment, worn differently on each track of the tape.
   bool stereo = false;
-  float pad_x = 0.5f, pad_y = 0.5f;  // the middle (Intensity 0 is clean)
 };
 
 // Accidents a fragment can suffer.
@@ -100,7 +97,7 @@ struct Algorithm {
 
 // The characters, ordered from clean to destroyed (the zones of Error).
 // Weights: -, rev, drift, speed, drop, jump, repeat, length, wow, dip, cut. On
-// their own they are subtle; CV2 brings the chaos. Until 2026-11-06 they were
+// their own they are subtle; Accidents brings the chaos. Until 2026-11-06 they were
 // Limpio, Gastada, Tartamudo, Tijera, Motor, Deriva, Espejo and Destruida.
 constexpr Algorithm kAlgorithms[kNumAlgorithms] = {
     {"Clean", 0.f, {0, 0, 0, 0, 0, 0, 0, 0}},
@@ -123,7 +120,7 @@ constexpr int kClean = 0;
 constexpr int kDegraded = 7;
 constexpr int kDigital = 8;
 
-/** Where each character sits on the plugin's pad, 0..1 from the top left:
+/** Where each character sits on the pad, 0..1 from the top left:
     six round the edges and two in the middle, Clean above and Degraded
     below. The pad is kPadAspect times taller than wide. */
 struct PadPoint {
@@ -146,7 +143,7 @@ constexpr float kPadAspect = 1.4f;
     a Kaoss Pad: the closer, the more; right on a point it is that character
     alone, and halfway between two it is half and half. */
 inline void PadMix(float x, float y, float* mix) {
-  // Clean is not on the pad (2026-11-13): Intensity at 0 is clean.
+  // Clean is not on the pad (2026-11-13): Accidents at 0 is clean.
   float total = 0.f;
   mix[kClean] = 0.f;
   for (int i = 1; i < kNumAlgorithms; i++) {
@@ -457,9 +454,9 @@ class Engine {
       }
       algorithm_ = a;
     } else {
-      // The error pot picks one character in fixed zones, with a little
+      // The character pot (the module) picks one character in fixed zones, with a little
       // hysteresis so a CV or a shaky pot does not flicker between two.
-      const float zone = params_.error * kNumAlgorithms;
+      const float zone = params_.character * kNumAlgorithms;
       if (fabsf(zone - (algorithm_ + 0.5f)) > 0.58f) {
         int a = static_cast<int>(zone);
         if (a < 0) a = 0;
@@ -480,7 +477,7 @@ class Engine {
     }
     if (moved > 0.3f) {
       for (int i = 0; i < kNumAlgorithms; i++) pattern_mix_[i] = mix_[i];
-      GeneratePattern(params_.chaos);
+      GeneratePattern(params_.accidents);
     }
   }
 
@@ -558,12 +555,12 @@ class Engine {
 
     // Just under 1 at the top: at 100 % it fades very slowly instead of
     // building up (infinite is Freeze's).
-    const float feedback = 0.98f * params_.sustain;
-    const float tape = params_.tape;
+    const float feedback = 0.98f * params_.feedback;
+    const float tape = params_.tape_sat;
     const float drive = 1.f + 2.5f * tape;
     // The pad is a general layer: Degraded brings the noise, Digital the
-    // crush, more with Intensity.
-    const float more = params_.chaos;  // Intensity 0: none
+    // crush, more with Accidents.
+    const float more = params_.accidents;  // 0: none
     const float noise = fminf(1.f, mix_[kDegraded] * more);
     const float crush = fminf(1.f, mix_[kDigital] * more);
     lofi_out_.Set(tape, noise, crush);
@@ -588,13 +585,13 @@ class Engine {
     const float body_release = 1.f - expf(-1.f / (0.15f * sample_rate_));
 
     // Mix: equal power, 50/50 at 75 % of the travel.
-    const float m = params_.mix;
+    const float m = params_.wet;
     const float x = m < 0.75f ? m / 0.75f * 0.5f : 0.5f + (m - 0.75f) * 2.f;
     const float dry_gain = cosf(x * kHalfPi);
     const float wet_gain = sinf(x * kHalfPi);
-    // Grano is a linear blend: the echo and the fragments are the same
+    // Balance is a linear blend: the echo and the fragments are the same
     // material, an equal power blend would make them louder in the middle.
-    const float grain_gain = params_.grano;
+    const float grain_gain = params_.balance;
     const float echo_gain = 1.f - grain_gain;
 
     for (size_t i = 0; i < size; i++) {
@@ -637,7 +634,7 @@ class Engine {
         echo[1] = tape_.Read(1, at);
       }
       // The pad on the echo too: each repetition can have an accident, like
-      // a fragment. With Sustain it is recorded again, so it builds up.
+      // a fragment. With Feedback it is recorded again, so it builds up.
       WearEcho(wobble, echo);
 
       // Fragments.
@@ -764,7 +761,7 @@ class Engine {
     Accident accident;
     float value;  // a random choice fixed with the step, e.g. x2 or x1/2
     // Whether the step fails is decided when it plays, not when it is made:
-    // it does while gate is under the density of accidents. So Intensity
+    // it does while gate is under the density of accidents. So Accidents
     // (and the pad) acts at once: turning it up lights up more steps of the
     // same pattern, turning it down puts them out (2026-11-13: before, it
     // only reached the steps as they were made again, a few per pass).
@@ -786,10 +783,10 @@ class Engine {
     const bool freezing = params_.freeze && !frozen_;
     frozen_ = params_.freeze;
     if (!freezing) return;
-    // What was playing stays: the Explorer at the centre is this moment.
+    // What was playing stays: Position at the centre is this moment.
     UpdateLoopLength();
     loop_phase_ = 0.f;
-    scrub_back_ = ExplorerBack(ScrubSpan());
+    scrub_back_ = PositionBack(ScrubSpan());
     loop_start_ = LatestStart() - scrub_back_;
     drag_gain_ = 1.f;
   }
@@ -818,14 +815,14 @@ class Engine {
       frozen, so the record head stays there). */
   double LatestStart() const { return tape_.head() - 64.0 - loop_length_; }
 
-  /** How far back the Tape Explorer puts the frozen loop. The centre is the
+  /** How far back Position puts the frozen loop. The centre is the
       moment of the freeze, to the left it goes back in time, to the right
       forward, round the ring of the tape from its oldest end: the whole
       travel of the slider is the whole reach once, and both ends meet half
       way back. */
-  double ExplorerBack(double span) const {
+  double PositionBack(double span) const {
     if (span <= 0.0) return 0.0;
-    double back = (0.5 - static_cast<double>(params_.explorer)) * span;
+    double back = (0.5 - static_cast<double>(params_.position)) * span;
     if (back < 0.0) back += span;
     return back;
   }
@@ -835,10 +832,10 @@ class Engine {
     // The place glides, so exploring does not click: it sounds like tape
     // dragged by hand. The drag is capped at about three octaves up, and
     // the faster it goes the quieter the loop, down to -12 dB, so a big move
-    // of the Explorer is still heard, organic, but not loud. It takes the
+    // of Position is still heard, organic, but not loud. It takes the
     // short way round the ring.
     const double span = ScrubSpan();
-    double distance = ExplorerBack(span) - scrub_back_;
+    double distance = PositionBack(span) - scrub_back_;
     if (distance > 0.5 * span) distance -= span;
     if (distance < -0.5 * span) distance += span;
     double step = distance * 0.0005;
@@ -855,7 +852,7 @@ class Engine {
       scrub_back_ = span > 0.0 ? scrub_back_ + span : 0.0;
       if (span > 0.0) drag_gain_ = 0.25f;
     }
-    // The end of the loop is where the Explorer is; a change of Time moves
+    // The end of the loop is where Position is; a change of Time moves
     // its start, gliding like the delay does.
     loop_start_ = LatestStart() - scrub_back_;
     const float drag = static_cast<float>(fabs(step));
@@ -986,7 +983,7 @@ class Engine {
       return;
     }
     // The fragments follow the echo, back to back: the delay, chopped. The
-    // Tape Explorer moves where on the tape they read.
+    // Position moves where on the tape they read.
     stream_next_ -= 1.f;
     if (stream_next_ <= 0.f) {
       // Short fragments are percussive: they let the hit through.
@@ -1003,11 +1000,11 @@ class Engine {
   }
 
   /** Not frozen, where the fragments read: with the echo, moved by the
-      Tape Explorer. */
-  double LivePoint() const { return tape_.head() - delay_ - ExplorerOffset(); }
+      Position. */
+  double LivePoint() const { return tape_.head() - delay_ - PositionOffset(); }
 
   /** Where a place on the stretch that repeats is, 0..1: frozen, the frozen
-      loop (which the Tape Explorer moves); otherwise the last delay time of
+      loop (which Position moves); otherwise the last delay time of
       tape, from where the echo reads towards the record head. */
   double Place(float place) const {
     if (frozen_) return loop_start_ + static_cast<double>(place) * loop_length_;
@@ -1100,8 +1097,8 @@ class Engine {
       the centre they read with the echo; to the left, older tape, up to
       kPositionSeconds further back (finer near the centre); to the right, fresher, up to
       right behind the record head. The rhythm stays Time's. */
-  double ExplorerOffset() const {
-    const float e = 2.f * (params_.explorer - 0.5f);
+  double PositionOffset() const {
+    const float e = 2.f * (params_.position - 0.5f);
     if (e >= 0.f) return -static_cast<double>(e * delay_);
     double most = tape_.available() - delay_ - 0.05 * sample_rate_;
     if (most > kPositionSeconds * sample_rate_) most = kPositionSeconds * sample_rate_;
@@ -1109,9 +1106,9 @@ class Engine {
   }
 
   float PickSemitones() {
-    // Voices: clean at noon, -12 to the left, +12, then +7, then +24 to the
+    // Intervals: none at noon, -12 to the left, +12, then +7, then +24 to the
     // right.
-    const float v = params_.voices;
+    const float v = params_.intervals;
     float d = fabsf(v - 0.5f) * 2.f;
     d = d < 0.04f ? 0.f : (d - 0.04f) / 0.96f;
     if (d <= 0.f) return 0.f;
@@ -1218,9 +1215,9 @@ class Engine {
         recipe.length *= step.value < 0.5f ? 0.3f : 2.5f;
         break;
       case kWow:
-        // Gentle on its own, about 20 cents; CV2 takes it up to 50. Twice as
+        // Gentle on its own, about 20 cents; Accidents takes it up to 50. Twice as
         // deep in Degraded, so in between as deep as its share of the wow.
-        recipe.wow = (18.f + 30.f * params_.chaos) * (0.6f + 0.4f * step.value) *
+        recipe.wow = (18.f + 30.f * params_.accidents) * (0.6f + 0.4f * step.value) *
                      (1.f + deep_wow_);
         break;
       case kCut:
@@ -1414,18 +1411,18 @@ class Engine {
   /** The step as it plays now: its accident, if the density lets it fail. */
   Step Live(const Step& step) const {
     Step now = step;
-    if (step.gate >= Density(params_.chaos)) now.accident = kNone;
+    if (step.gate >= Density(params_.accidents)) now.accident = kNone;
     return now;
   }
 
-  /** How many steps fail. The pad picks the character, Intensity how much
+  /** How many steps fail. The pad picks the character, Accidents how much
       of it: at 0 nothing fails, clean whatever the pad says (JKO,
-      2026-11-13: "Intensity 0 para mí es Clean"); all the way, the
-      character's own density plus up to 65 % more (as Intensity at 100 %
+      2026-11-13: "Intensity 0 para mí es Clean", Intensity being Accidents now); all the way, the
+      character's own density plus up to 65 % more (as Accidents at 100 %
       always was). Clean stays clean. */
-  float Density(float chaos) const {
+  float Density(float amount) const {
     if (density_ <= 0.f) return 0.f;
-    return fminf(1.f, chaos * (density_ + 0.65f * (1.f - mix_[kClean])));
+    return fminf(1.f, amount * (density_ + 0.65f * (1.f - mix_[kClean])));
   }
 
   void GeneratePattern(float) {
@@ -1433,12 +1430,11 @@ class Engine {
     for (auto& step : echo_pattern_) step = NewStep();
   }
 
-  /** A living loop: every time round a few steps change. CV2 makes it many
+  /** A living loop: every time round a few steps change. Accidents makes it many
       more, and more of them accidents. */
   void MutatePattern() { Mutate(pattern_); }
   void Mutate(Step* pattern) {
-    const float chaos = params_.chaos;
-    const float rate = 0.04f + 0.57f * chaos;
+    const float rate = 0.04f + 0.57f * params_.accidents;
     for (int i = 0; i < kPatternSteps; i++) {
       if (random_.Uniform() < rate) pattern[i] = NewStep();
     }
@@ -1515,7 +1511,7 @@ class Engine {
         e.stutter = len * (step.value < 0.5f ? 0.3f : 0.5f);
         break;
       case kWow: {
-        const float cents = (18.f + 30.f * params_.chaos) *
+        const float cents = (18.f + 30.f * params_.accidents) *
                             (0.6f + 0.4f * step.value) * (1.f + deep_wow_);
         const float seconds = len / sample_rate_;
         const float hz = fminf(6.f, fmaxf(0.7f, 1.5f / seconds));
@@ -1682,7 +1678,7 @@ class Engine {
   double loop_start_ = 0.0;
   float loop_length_ = 0.f;
   float loop_phase_ = 0.f;
-  double scrub_back_ = 0.0;  // frozen: how far back the Explorer has gone
+  double scrub_back_ = 0.0;  // frozen: how far back Position has gone
   float drag_gain_ = 1.f;    // frozen: the loop ducks while it is dragged
 
   int algorithm_ = 0;
