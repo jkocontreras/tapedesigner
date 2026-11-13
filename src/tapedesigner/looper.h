@@ -1,60 +1,87 @@
 #pragma once
 /**
- * Loop: a snapshot of what Tapedesigner just played, repeated (JKO,
- * 2026-11-12: "como una grabación loopeada... es como una foto").
+ * The cassette: a snapshot of what Tapedesigner just played, which becomes
+ * its input (JKO, 2026-11-12/13: "como una grabación loopeada... es como una
+ * foto"; "el loop se vuelve entrada, ya que corta el in. Y luego puedes
+ * reprocesarlo y volver a grabar el buffer": experiments like Alvin Lucier's
+ * or degrading tape loops).
  *
- * The output is always being recorded into its own ring. Pressing Loop
- * repeats the last whole pulses that sounded (1, 2, 4, 8 or 16 beats of the
- * tempo), ending on the last beat before the press so the loop sits on the
- * grid, and it replaces everything: only the loop is heard, like Wet at 100 %,
- * until it is released. It always follows the tempo, Clock or not: Beat() is
- * called on every beat of the transport, and with the transport stopped it
- * keeps counting at the last tempo it knew.
+ * The output is always being recorded into a ring. Pressing the cassette
+ * takes the last whole pulses that sounded (up to 16 beats of the tempo,
+ * ending on the last beat before the press) into the side in use, A or B,
+ * replacing what it held. While it is on, that recording loops in place of
+ * the live input: the effect processes it like any input, Wet and all.
+ * Re-record (the circular arrow) waits for the end of the loop and puts what
+ * the effect made of the last pass in its place: another generation; the one
+ * before is lost. The two sides keep a recording each; switching sides while
+ * it is on plays the other one, and an empty side gets a copy of the
+ * recording that was playing, like dubbing a cassette.
  *
- * Recording stops while looping, so the snapshot stays put; changing the
- * number of pulses takes more or fewer of the same recording, still ending on
- * the same beat. The seam crossfades into what came just before the loop, and
- * Loop fades in and out, so neither clicks.
+ * It always follows the tempo, Clock or not: Beat() is called on every beat
+ * of the transport, and with the transport stopped it keeps counting at the
+ * last tempo it knew. The number of pulses (1, 2, 4, 8 or 16) can change
+ * while it plays: more or fewer of the same recording, ending on the same
+ * beat. The seam crossfades into what came just before the loop, and the
+ * input fades between live and loop, so neither clicks.
+ *
+ * Per block: Input() puts the loop in place of the input, then the engine
+ * runs, then Record() takes the engine's output.
  */
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace tapedesigner {
 
 constexpr int kLoopPulses[] = {1, 2, 4, 8, 16};
 constexpr int kNumLoopPulses = 5;
+constexpr int kMostPulses = 16;
 
 class Looper {
  public:
-  void Init(float sample_rate, float* left, float* right, size_t length) {
+  /** ring: the output, always recording. a, b: the two sides, each as long
+      as the ring. */
+  void Init(float sample_rate, float* ring_l, float* ring_r, float* a_l,
+            float* a_r, float* b_l, float* b_r, size_t length) {
     sample_rate_ = sample_rate;
-    buffer_[0] = left;
-    buffer_[1] = right;
+    ring_[0] = ring_l;
+    ring_[1] = ring_r;
     length_ = length;
-    for (size_t i = 0; i < length; i++) left[i] = right[i] = 0.f;
+    for (size_t i = 0; i < length; i++) ring_l[i] = ring_r[i] = 0.f;
+    side_[0] = Side{{a_l, a_r}, 0, 0.f, 0};
+    side_[1] = Side{{b_l, b_r}, 0, 0.f, 0};
     written_ = 0;
     period_ = 0.5f * sample_rate;  // 120 BPM until a beat says otherwise
     since_beat_ = 0.f;
     beat_at_ = 0;
     real_beats_ = false;
     since_real_ = 0.f;
-    looping_ = false;
-    on_ = false;
+    on_ = looping_ = false;
     mix_ = 0.f;
     seam_ = static_cast<uint32_t>(0.004f * sample_rate);
     fade_step_ = 1.f / (0.008f * sample_rate);
+    current_ = wanted_ = 0;
+    rerecord_ = false;
+    rerecord_at_ = kNever;
   }
 
-  /** On (true) or off. Takes effect at once, with a short fade. */
-  void Set(bool on, int pulses_index) {
+  /** On (true) or off, how many pulses, and which side (0 A, 1 B). */
+  void Set(bool on, int pulses_index, int side) {
     if (pulses_index < 0) pulses_index = 0;
     if (pulses_index >= kNumLoopPulses) pulses_index = kNumLoopPulses - 1;
     pulses_ = kLoopPulses[pulses_index];
     on_ = on;
+    wanted_ = side == 1 ? 1 : 0;
   }
 
-  /** A beat of the transport, between Process calls. */
+  /** The circular arrow: at the end of the loop, what the effect made of
+      the last pass replaces the recording. */
+  void Rerecord() {
+    if (looping_) rerecord_ = true;
+  }
+
+  /** A beat of the transport, between blocks. */
   void Beat() {
     // The tempo, from the time between two beats in a row.
     if (real_beats_ && since_real_ > 0.05f * sample_rate_ &&
@@ -68,104 +95,188 @@ class Looper {
   }
 
   bool looping() const { return looping_; }
-  /** Samples per beat Loop is counting with. */
   float period() const { return period_; }
-  /** Beats per minute Loop is counting with. */
   float bpm() const { return 60.f * sample_rate_ / period_; }
 
-  /** Records the output, or replaces it with the loop. In place. */
-  void Process(float* left, float* right, size_t size) {
+  /** The loop in place of the input, in place, while it is on. */
+  void Input(float* left, float* right, size_t size) {
+    if (!looping_ && on_) Start();
+    if (looping_ && wanted_ != current_) Turn();
     for (size_t i = 0; i < size; i++) {
-      Count();
-      if (on_ && !looping_ && mix_ <= 0.f) Start();
-      // Fade towards the loop when on, back to the output when off; once it
-      // is all output again, recording goes on.
+      Count(i);
       if (on_) {
         mix_ = fminf(1.f, mix_ + fade_step_);
       } else if (mix_ > 0.f) {
         mix_ = fmaxf(0.f, mix_ - fade_step_);
       }
-      if (looping_) {
-        float loop[2];
-        Read(loop);
-        phase_++;
-        // An equal power fade: the loop and the output are not alike.
-        const float a = sinf(1.5707963f * mix_);
-        const float b = cosf(1.5707963f * mix_);
-        left[i] = b * left[i] + a * loop[0];
-        right[i] = b * right[i] + a * loop[1];
-        if (mix_ <= 0.f && !on_) looping_ = false;
+      if (!looping_) continue;
+      float loop[2];
+      const uint64_t span = Span();
+      if (span == 0) {
+        loop[0] = loop[1] = 0.f;
       } else {
-        const size_t at = written_ % length_;
-        buffer_[0][at] = left[i];
-        buffer_[1][at] = right[i];
-        written_++;
+        // The end of a pass: a re-recording happens here.
+        if (rerecord_ && phase_ > 0 && phase_ % span == 0) {
+          rerecord_ = false;
+          rerecord_at_ = written_ + i;
+        }
+        Read(span, loop);
       }
+      phase_++;
+      // An equal power fade between the live input and the loop.
+      const float a = sinf(1.5707963f * mix_);
+      const float b = cosf(1.5707963f * mix_);
+      left[i] = b * left[i] + a * loop[0];
+      right[i] = b * right[i] + a * loop[1];
+      if (mix_ <= 0.f && !on_) looping_ = false;
+    }
+  }
+
+  /** The output, into the ring; and the re-recording, once its pass has
+      been recorded. */
+  void Record(const float* left, const float* right, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+      // The pass ended right before this sample: it is all in the ring.
+      if (written_ == rerecord_at_) {
+        rerecord_at_ = kNever;
+        TakeAgain();
+      }
+      const size_t at = written_ % length_;
+      ring_[0][at] = left[i];
+      ring_[1][at] = right[i];
+      written_++;
     }
   }
 
  private:
+  static constexpr uint64_t kNever = ~0ull;
+
+  struct Side {
+    float* buffer[2];
+    uint64_t length;  // samples of loop, after seam_ samples of lead-in
+    float period;     // samples per pulse when it was recorded
+    int pulses;       // 0 is empty
+  };
+
   /** The beat grid: with the transport stopped, virtual beats at the last
-      tempo, in line with the last real one. */
-  void Count() {
+      tempo, in line with the last real one. i: how far into the block, as
+      the ring is only written after the engine. */
+  void Count(size_t i) {
     since_beat_ += 1.f;
     since_real_ += 1.f;
     if (since_beat_ >= period_ &&
         (!real_beats_ || since_real_ > 1.5f * period_)) {
       since_beat_ -= period_;
-      beat_at_ = written_;
+      beat_at_ = written_ + i;
     }
   }
 
-  void Start() {
-    // Ends on the last beat; as many pulses as were recorded, at most.
-    end_ = beat_at_;
-    loop_period_ = period_;
-    looping_ = true;
-    // Where in the loop it plays now: as far past a beat as the press was,
-    // so the loop keeps the grid.
-    phase_ = static_cast<uint64_t>(written_ - end_);
-  }
-
-  void Read(float* out) {
-    // How far back from the loop's end the recording still holds, keeping
-    // room for the seam.
+  /** Copies from the ring, the length samples ending at end (plus the
+      lead-in before them), into a side. */
+  bool Take(Side* side, uint64_t end, uint64_t length) {
     const uint64_t kept = written_ < length_ ? written_ : length_;
-    const uint64_t since = written_ - end_;
-    const uint64_t most = kept > since + 64 ? kept - since - 64 : 0;
-    uint64_t pulses = static_cast<uint64_t>(pulses_);
-    uint64_t span = static_cast<uint64_t>(pulses * loop_period_ + 0.5f);
-    while (pulses > 1 && span + seam_ > most) {
+    if (end > written_ || written_ - end + length + seam_ > kept) return false;
+    const uint64_t from = end - length - seam_;
+    for (uint64_t k = 0; k < length + seam_; k++) {
+      const size_t at = (from + k) % length_;
+      side->buffer[0][k] = ring_[0][at];
+      side->buffer[1][k] = ring_[1][at];
+    }
+    side->length = length;
+    return true;
+  }
+
+  /** The press: the last whole pulses that sounded, as many as fit, up to
+      16, into the side in use. */
+  void Start() {
+    current_ = wanted_;
+    Side& side = side_[current_];
+    const uint64_t end = beat_at_;
+    int pulses = kMostPulses;
+    const uint64_t room = length_ - seam_ - 64;
+    while (pulses > 1 &&
+           (static_cast<uint64_t>(pulses * period_) > room ||
+            !Take(&side, end, static_cast<uint64_t>(pulses * period_ + 0.5f)))) {
       pulses /= 2;
-      span = static_cast<uint64_t>(pulses * loop_period_ + 0.5f);
     }
-    if (span < 64 || span + seam_ > most) {
-      out[0] = out[1] = 0.f;
-      return;
+    if (pulses == 1 && !Take(&side, end, static_cast<uint64_t>(period_ + 0.5f))) {
+      return;  // not even a pulse recorded yet
     }
-    const uint64_t start = end_ - span;
+    side.period = period_;
+    side.pulses = pulses;
+    looping_ = true;
+    rerecord_ = false;
+    rerecord_at_ = kNever;
+    // As far past a beat as the press was, so the loop keeps the grid.
+    phase_ = written_ - end;
+  }
+
+  /** Switching sides while playing: the other one, or, if it is empty, a
+      copy of this one. */
+  void Turn() {
+    Side& from = side_[current_];
+    Side& to = side_[wanted_];
+    if (to.pulses == 0) {
+      const uint64_t n = from.length + seam_;
+      for (int c = 0; c < 2; c++) {
+        std::memcpy(to.buffer[c], from.buffer[c], n * sizeof(float));
+      }
+      to.length = from.length;
+      to.period = from.period;
+      to.pulses = from.pulses;
+    }
+    current_ = wanted_;
+    rerecord_ = false;
+    rerecord_at_ = kNever;
+  }
+
+  /** Re-record: the pass that just ended, as the effect made it. */
+  void TakeAgain() {
+    Side& side = side_[current_];
+    const uint64_t span = Span();
+    if (span == 0) return;
+    if (Take(&side, written_, span)) {
+      side.pulses = static_cast<int>(span / side.period + 0.5f);
+      if (side.pulses < 1) side.pulses = 1;
+      side.length = span;
+      // The phase goes on: the new recording lines up with the old one.
+    }
+  }
+
+  /** How long the loop plays: the pulses chosen, at most those recorded. */
+  uint64_t Span() const {
+    const Side& side = side_[current_];
+    if (side.pulses == 0) return 0;
+    int pulses = pulses_ < side.pulses ? pulses_ : side.pulses;
+    uint64_t span = static_cast<uint64_t>(pulses * side.period + 0.5f);
+    if (span > side.length) span = side.length;
+    return span < 64 ? 0 : span;
+  }
+
+  void Read(uint64_t span, float* out) const {
+    const Side& side = side_[current_];
+    // The last span samples of the recording, after the lead-in.
+    const uint64_t start = seam_ + side.length - span;
     const uint64_t p = phase_ % span;
-    out[0] = Sample(0, start + p);
-    out[1] = Sample(1, start + p);
+    out[0] = side.buffer[0][start + p];
+    out[1] = side.buffer[1][start + p];
     // The seam: the end of the loop fades into what came right before its
     // start, which flows into the start itself.
     if (p + seam_ >= span) {
       const float w = static_cast<float>(p + seam_ - span) / seam_;
       const uint64_t before = start - (span - p);
       const float a = sinf(1.5707963f * w), b = cosf(1.5707963f * w);
-      out[0] = b * out[0] + a * Sample(0, before);
-      out[1] = b * out[1] + a * Sample(1, before);
+      out[0] = b * out[0] + a * side.buffer[0][before];
+      out[1] = b * out[1] + a * side.buffer[1][before];
     }
   }
 
-  float Sample(int channel, uint64_t at) const {
-    return buffer_[channel][at % length_];
-  }
-
   float sample_rate_ = 48000.f;
-  float* buffer_[2] = {nullptr, nullptr};
+  float* ring_[2] = {nullptr, nullptr};
   size_t length_ = 0;
-  uint64_t written_ = 0;   // samples recorded so far, absolute
+  Side side_[2] = {};
+  int current_ = 0, wanted_ = 0;
+  uint64_t written_ = 0;    // samples recorded so far, absolute
   float period_ = 24000.f;  // samples per beat
   float since_beat_ = 0.f;
   uint64_t beat_at_ = 0;    // where on the recording the last beat fell
@@ -176,8 +287,9 @@ class Looper {
   int pulses_ = 4;
   float mix_ = 0.f, fade_step_ = 0.f;
   uint32_t seam_ = 192;
-  uint64_t end_ = 0, phase_ = 0;
-  float loop_period_ = 24000.f;
+  uint64_t phase_ = 0;
+  bool rerecord_ = false;
+  uint64_t rerecord_at_ = kNever;
 };
 
 }  // namespace tapedesigner
