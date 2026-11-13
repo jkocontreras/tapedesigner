@@ -761,6 +761,12 @@ class Engine {
   struct Step {
     Accident accident;
     float value;  // a random choice fixed with the step, e.g. x2 or x1/2
+    // Whether the step fails is decided when it plays, not when it is made:
+    // it does while gate is under the density of accidents. So Intensity
+    // (and the pad) acts at once: turning it up lights up more steps of the
+    // same pattern, turning it down puts them out (2026-11-13: before, it
+    // only reached the steps as they were made again, a few per pass).
+    float gate;
   };
 
   struct Recipe {  // a fragment before it starts, kept for repeats
@@ -1151,8 +1157,8 @@ class Engine {
     // The error pattern decides this fragment's accident. In S each channel
     // has its own: the right one takes the step half a pattern away, so the
     // pattern keeps its pace and the two tracks wear differently.
-    const Step step = pattern_[step_];
-    const Step other = pattern_[(step_ + kPatternSteps / 2) % kPatternSteps];
+    const Step step = Live(pattern_[step_]);
+    const Step other = Live(pattern_[(step_ + kPatternSteps / 2) % kPatternSteps]);
     step_++;
     if (step_ >= kPatternSteps) {
       step_ = 0;
@@ -1387,9 +1393,8 @@ class Engine {
     deep_wow_ = wow > 0.f ? deep / wow : 0.f;
   }
 
-  Step NewStep(float density) {
-    Step step = {kNone, random_.Uniform()};
-    if (random_.Uniform() >= density) return step;
+  Step NewStep() {
+    Step step = {kNone, random_.Uniform(), random_.Uniform()};
     float total = 0.f;
     for (int k = 1; k < kNumAccidents; k++) total += accident_[k];
     if (total <= 0.f) return step;
@@ -1404,16 +1409,22 @@ class Engine {
     return step;
   }
 
+  /** The step as it plays now: its accident, if the density lets it fail. */
+  Step Live(const Step& step) const {
+    Step now = step;
+    if (step.gate >= Density(params_.chaos)) now.accident = kNone;
+    return now;
+  }
+
   float Density(float chaos) const {
     if (density_ <= 0.f) return 0.f;  // Clean stays clean
     // CV2 adds chaos to all but the share of Clean.
     return fminf(1.f, density_ + 0.65f * chaos * (1.f - mix_[kClean]));
   }
 
-  void GeneratePattern(float chaos) {
-    const float density = Density(chaos);
-    for (auto& step : pattern_) step = NewStep(density);
-    for (auto& step : echo_pattern_) step = NewStep(density);
+  void GeneratePattern(float) {
+    for (auto& step : pattern_) step = NewStep();
+    for (auto& step : echo_pattern_) step = NewStep();
   }
 
   /** A living loop: every time round a few steps change. CV2 makes it many
@@ -1422,9 +1433,8 @@ class Engine {
   void Mutate(Step* pattern) {
     const float chaos = params_.chaos;
     const float rate = 0.04f + 0.57f * chaos;
-    const float density = Density(chaos);
     for (int i = 0; i < kPatternSteps; i++) {
-      if (random_.Uniform() < rate) pattern[i] = NewStep(density);
+      if (random_.Uniform() < rate) pattern[i] = NewStep();
     }
   }
 
@@ -1533,8 +1543,8 @@ class Engine {
       echo_len_ = fmaxf(delay_, least);
     }
     echo_pos_ = 0.f;
-    const Step step = echo_pattern_[echo_step_];
-    const Step other = echo_pattern_[(echo_step_ + kPatternSteps / 2) % kPatternSteps];
+    const Step step = Live(echo_pattern_[echo_step_]);
+    const Step other = Live(echo_pattern_[(echo_step_ + kPatternSteps / 2) % kPatternSteps]);
     echo_step_++;
     if (echo_step_ >= kPatternSteps) {
       echo_step_ = 0;
