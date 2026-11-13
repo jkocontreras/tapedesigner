@@ -9,8 +9,8 @@
  * Like choosing a cassette (JKO, 2026-11-13). The output is always being
  * recorded into a ring. The cassette button plays the side chosen, A or B,
  * in place of the live input: the effect processes it like any input, Wet
- * and all. An empty side first takes the last whole pulses that sounded (up
- * to 16 beats, ending on the last beat). REC records: while playing, it
+ * and all; on an empty side it waits, the live input going on, until REC
+ * fills it. Only REC records: while playing, it
  * waits for the end of the loop and puts what the effect made of the last
  * pass in its place (another generation; the one before is lost); stopped,
  * it takes the last pulses that sounded into the side chosen. Switching
@@ -84,6 +84,7 @@ class Looper {
     } else {
       Capture(&side_[wanted_]);
       flash_ = 0.4f * sample_rate_;  // red for a moment
+      // With the cassette on, waiting on an empty side, it starts playing.
     }
   }
 
@@ -118,7 +119,7 @@ class Looper {
     if (flash_ > 0.f) flash_ -= static_cast<float>(size);
     for (size_t i = 0; i < size; i++) {
       Count(i);
-      if (on_) {
+      if (on_ && looping_) {  // waiting on an empty side: still live
         mix_ = fminf(1.f, mix_ + fade_step_);
       } else if (mix_ > 0.f) {
         mix_ = fmaxf(0.f, mix_ - fade_step_);
@@ -200,14 +201,13 @@ class Looper {
     return true;
   }
 
-  /** The cassette pressed: it plays the side chosen, from the grid. An
-      empty side first takes the last pulses that sounded, so it never plays
-      silence. (Until 2026-11-13 every press recorded over the side, so a
-      side could not be played back without losing it.) */
+  /** The cassette pressed: it plays the side chosen, from the grid. Only
+      REC records (JKO, 2026-11-13): on an empty side it waits, the live
+      input going on, until REC fills it. */
   void Start() {
     current_ = wanted_;
     Side& side = side_[current_];
-    if (side.pulses == 0 && !Capture(&side)) return;
+    if (side.pulses == 0) return;
     looping_ = true;
     rerecord_ = false;
     rerecord_at_ = kNever;
