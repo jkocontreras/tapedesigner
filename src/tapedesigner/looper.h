@@ -24,6 +24,14 @@
  * beat. The seam crossfades into what came just before the loop, and the
  * input fades between live and loop, so neither clicks.
  *
+ * In time with the bars of the project (JKO, 2026-11-18): every pulse has
+ * its number in the song (SetBeatNumber(), from Live's position), and every
+ * side remembers the pulse it starts on. REC, stopped, takes the pulses that
+ * end on the last bar line, so a side starts on a downbeat. The cassette
+ * pressed comes in at once, at the place of the loop that belongs to that
+ * moment of the bar, as if it had been playing all along; so does switching
+ * sides, and a jump of the transport, while the speed is x1.
+ *
  * Per block: Input() puts the loop in place of the input, then the engine
  * runs, then Record() takes the engine's output.
  */
@@ -49,14 +57,18 @@ class Looper {
     ring_[1] = ring_r;
     length_ = length;
     for (size_t i = 0; i < length; i++) ring_l[i] = ring_r[i] = 0.f;
-    side_[0] = Side{{a_l, a_r}, 0, 0.f, 0};
-    side_[1] = Side{{b_l, b_r}, 0, 0.f, 0};
+    side_[0] = Side{{a_l, a_r}, 0, 0.f, 0, 0};
+    side_[1] = Side{{b_l, b_r}, 0, 0.f, 0, 0};
     written_ = 0;
     period_ = 0.5f * sample_rate;  // 120 BPM until a beat says otherwise
     since_beat_ = 0.f;
     beat_at_ = 0;
     real_beats_ = false;
     since_real_ = 0.f;
+    beat_number_ = 0;
+    bar_beats_ = 4;
+    bar_at_ = 0;
+    bar_known_ = false;
     on_ = looping_ = false;
     mix_ = 0.f;
     seam_ = static_cast<uint32_t>(0.004f * sample_rate);
@@ -126,7 +138,26 @@ class Looper {
     real_beats_ = true;
     since_real_ = 0.f;
     since_beat_ = 0.f;
-    beat_at_ = written_;
+    NextBeat(written_);
+  }
+
+  /** Where the transport is: the number in the song of the last beat (0 the
+      first one), when it is known for sure (between beats). A number other
+      than the one counted is a jump, or the first news: the loop goes to its
+      place in the bar. */
+  void SetBeatNumber(int64_t number) {
+    if (number == beat_number_) return;
+    beat_number_ = number;
+    bar_at_ = beat_at_ - static_cast<uint64_t>(Mod(number, bar_beats_) * period_);
+    bar_known_ = bar_at_ <= beat_at_;
+    if (speed_target_ == 1.f) Align();
+  }
+
+  /** Pulses per bar: 4 in 4/4, 3 in 3/4 or 6/8. */
+  void SetBarBeats(int beats) {
+    if (beats < 1) beats = 1;
+    if (beats > kMostPulses) beats = kMostPulses;
+    bar_beats_ = beats;
   }
 
   bool looping() const { return looping_; }
@@ -231,7 +262,39 @@ class Looper {
     uint64_t length;  // samples of loop, after seam_ samples of lead-in
     float period;     // samples per pulse when it was recorded
     int pulses;       // 0 is empty
+    int64_t first;    // the number in the song of its first pulse
   };
+
+  static int64_t Mod(int64_t a, int64_t b) {
+    const int64_t m = a % b;
+    return m < 0 ? m + b : m;
+  }
+
+  /** A beat, real or not, at a place on the recording. */
+  void NextBeat(uint64_t at) {
+    beat_at_ = at;
+    beat_number_++;
+    if (Mod(beat_number_, bar_beats_) == 0) {
+      bar_at_ = at;
+      bar_known_ = true;
+    }
+  }
+
+  /** While it plays, the loop to the place it would be at had it played
+      since its first pulse. */
+  void Align() {
+    if (!looping_) return;
+    const Side& side = side_[current_];
+    const uint64_t span = Span();
+    if (span == 0) return;
+    const int64_t k = Mod(beat_number_ - side.first, side.pulses);
+    phase_ = static_cast<double>(k) * side.period +
+             static_cast<double>(static_cast<int64_t>(written_ - beat_at_));
+    double p = fmod(phase_, static_cast<double>(span));
+    if (p < 0.0) p += static_cast<double>(span);
+    last_p_ = p;       // no false end of a pass
+    passing_ = false;  // a re-recording waits for a whole pass
+  }
 
   /** The beat grid: with the transport stopped, virtual beats at the last
       tempo, in line with the last real one. i: how far into the block, as
@@ -242,7 +305,7 @@ class Looper {
     if (since_beat_ >= period_ &&
         (!real_beats_ || since_real_ > 1.5f * period_)) {
       since_beat_ -= period_;
-      beat_at_ = written_ + i;
+      NextBeat(written_ + i);
     }
   }
 
@@ -271,17 +334,18 @@ class Looper {
     looping_ = true;
     rerecord_ = false;
     rerecord_at_ = kNever;
-    passing_ = false;  // a re-recording waits for a whole pass
-    last_p_ = 0.0;
-    // A recording starts on a beat: as far into it as we are past one.
-    phase_ = static_cast<double>(written_ - beat_at_);
+    // At once, at the place of the loop for this moment of the bar.
+    Align();
   }
 
   /** The last whole pulses that sounded, as many as fit, up to 16, ending on
-      the last beat. */
+      the last bar line (on the last beat, before Live has said where the
+      bars are). */
   bool Capture(Side* into) {
     Side& side = *into;
-    const uint64_t end = beat_at_;
+    const uint64_t end = bar_known_ ? bar_at_ : beat_at_;
+    const int64_t end_number =
+        bar_known_ ? beat_number_ - Mod(beat_number_, bar_beats_) : beat_number_;
     int pulses = kMostPulses;
     const uint64_t room = length_ - seam_ - 64;
     while (pulses > 1 &&
@@ -294,6 +358,7 @@ class Looper {
     }
     side.period = period_;
     side.pulses = pulses;
+    side.first = end_number - pulses;
     return true;
   }
 
@@ -310,11 +375,13 @@ class Looper {
       to.length = from.length;
       to.period = from.period;
       to.pulses = from.pulses;
+      to.first = from.first;
     }
     current_ = wanted_;
     rerecord_ = false;
     rerecord_at_ = kNever;
     passing_ = false;
+    if (speed_target_ == 1.f) Align();
   }
 
   /** Re-record: the pass that just ended, as the effect made it, as long
@@ -335,6 +402,11 @@ class Looper {
       side.pulses = pulses;
       side.period = static_cast<float>(length) / pulses;
       side.length = length;
+      // Its first pulse: the pulses of the pass, ending on the beat nearest
+      // to where it ended.
+      const double beats = static_cast<double>(beat_number_) +
+                           static_cast<double>(static_cast<int64_t>(written_ - beat_at_)) / period_;
+      side.first = static_cast<int64_t>(llround(beats)) - pulses;
       // The new recording starts where the pass ended.
       phase_ = static_cast<double>(ahead) * speed_;
       last_p_ = 0.0;
@@ -389,6 +461,10 @@ class Looper {
   uint64_t beat_at_ = 0;    // where on the recording the last beat fell
   bool real_beats_ = false;
   float since_real_ = 0.f;
+  int64_t beat_number_ = 0;  // the number in the song of the beat at beat_at_
+  int bar_beats_ = 4;        // pulses per bar
+  uint64_t bar_at_ = 0;      // where on the recording the last bar line fell
+  bool bar_known_ = false;
 
   bool on_ = false, looping_ = false;
   int pulses_ = 4;
