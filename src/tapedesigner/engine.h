@@ -646,7 +646,6 @@ class Engine {
     }
   }
 
-  void ReleaseAll() { holding_ = 0; }
 
   void Process(const float* in_l, const float* in_r, float* out_l,
                float* out_r, size_t size) {
@@ -766,13 +765,13 @@ class Engine {
       ProcessFragments(wobble * SpreadPlace(), grains);
       if (params_.note_env >= 0.f) {
         // Attack while a key is held, release when none is.
-        const float x = params_.note_env;
+        const float env = params_.note_env;
         const float centre = 0.01f;
         const float longer = 200.f;  // 10 ms to 2 s
-        const float attack = x < 0.5f ? centre * powf(longer, (0.5f - x) / 0.5f) : centre;
-        const float release = x > 0.5f ? centre * powf(longer, (x - 0.5f) / 0.5f) : centre;
+        const float attack = env < 0.5f ? centre * powf(longer, (0.5f - env) / 0.5f) : centre;
+        const float release = env > 0.5f ? centre * powf(longer, (env - 0.5f) / 0.5f) : centre;
         bool key_down = false;
-        for (int i = 0; i < holding_; i++) key_down = key_down || held_[i].down;
+        for (int k = 0; k < holding_; k++) key_down = key_down || held_[k].down;
         if (key_down) {
           note_level_ += 1.f / (attack * sample_rate_);
           if (note_level_ > 1.f) note_level_ = 1.f;

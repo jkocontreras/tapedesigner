@@ -1,7 +1,7 @@
 /*
  * Tapedesigner para el Carciofo.
  * El sonido vive en engine.h; este archivo lee el panel y se lo pasa.
- * Diseño del panel y del LED: DISENO.md.
+ * Diseño del panel y del LED: DISENO.md. Guía de uso: GUIA_RAPIDA.md.
  *
  * Cuatro modos (B2, toque corto, los recorre; B1 siempre es Freeze):
  *   Delay      P1 Time       P2 Feedback  P3 Balance    P4 Position
@@ -10,19 +10,31 @@
  *   Granos 2   P1 Pitch      P2 Intervals P3 Forma      P4 Balance
  *   Cinta      P1 Carácter   P2 Intensity P3 Tape Sat.  P4 Filtro
  *
+ * Botones:
  *   B1: toque = Freeze; doble toque = vuelve a vivo y graba un loop (otro toque lo cierra);
- *       mantenido = llama a la memoria guardada en la flash.
+ *       mantenido 0,8 s = llama a la memoria guardada en la flash.
  *   B2: toque corto = modo; mantenido 3 s = borra la memoria y la cinta.
  *   B1 + B2 mantenidos 3 s: reset de controles. B2 y luego B1: modo de las entradas de CV.
  *   Los botones se leen en el callback de audio, para que no se pierdan mientras el bucle
  *   principal escribe la memoria en la flash.
- *   La velocidad del loop de Freeze parte en x1 adelante cada vez que se activa;
- *   STOP al centro, reversa hacia la izquierda, x2 en los extremos.
- *   El LED se pone blanco cuando Pitch o la velocidad están en su valor original.
- *   Filtro: centro neutral, izquierda pasa-bajos, derecha pasa-altos, a la salida del efecto.
- *   CV1: clock.  CV2: se suma a Position, en todos los modos.
- *   Pitch, velocidad del loop, Position y Filtro usan recogida (pickup); el resto, el pote es el valor (con una transición de unos 150 ms al moverlo).
- *   2026-11-29: sale el modo Loop (las dos caras); queda en Max for Live.
+ *
+ * Entradas de CV (tres modos):
+ *   1: CV1 clock (se engancha tras tres pulsos parejos), CV2 se suma a Position.
+ *   2: CV1 gate, CV2 lugar en los últimos 5 s de cinta.
+ *   3: CV1 gate, CV2 pitch (1 V/oct); Forma es la envolvente de la nota.
+ *
+ * Potes: el pote es el valor, con una transición de unos 150 ms al moverlo. Pitch, velocidad
+ * del loop, Position y Filtro usan recogida (pickup): el valor no cambia hasta que el pote
+ * pasa por él.
+ *
+ * Freeze: la velocidad del loop parte en x1 adelante cada vez que se activa; STOP al centro,
+ * reversa hacia la izquierda, x2 en los extremos. Los granos nacen donde va el loop.
+ *
+ * LED: color del modo; blanco cuando Pitch, velocidad, Intervals o Filtro están en su valor
+ * original o neutral; violeta fijo con la velocidad en STOP; destellos blancos mientras se
+ * guarda la memoria.
+ *
+ * 2026-11-29: sale el modo Loop (las dos caras); queda en Max for Live.
  */
 #include <cmath>
 #include <cstdint>
@@ -101,8 +113,6 @@ static int layout = 0;
 // de donde estaba; desde ahí es el valor (2026-11-30; antes llevaba un escalado,
 // que dejaba tramos muertos del recorrido cuando valor y pote no coincidían).
 static float anchorPot[4] = {0, 0, 0, 0};
-static float anchorVal[4] = {0, 0, 0, 0};
-static float prevPot[4] = {0, 0, 0, 0};
 static const float kDead = 0.004f;  // zona muerta de potes y CV (ruido del ADC)
 static float potFilt[4] = {0, 0, 0, 0};    // lectura suavizada
 static float potSmooth[4] = {0, 0, 0, 0};  // con zona muerta: no tiembla
@@ -127,7 +137,6 @@ static bool IsPickup(int p) {
 }
 static int mode = MODE_DELAY;
 
-static const uint32_t kEraseTapeMs = 3000;
 static const uint32_t kTapMaxMs = 400;
 static const uint32_t kLedHoldMs = 3000;
 static uint32_t lastTouch = 0;  // cuándo se movió un pote por última vez (LED)
@@ -149,7 +158,6 @@ static float Varispeed(float knob) {
 static void Anchor() {
   for (int i = 0; i < 4; i++) {
     anchorPot[i] = potSmooth[i];
-    anchorVal[i] = param[kLayout[layout][i]];
     touched[i] = false;
     caught[i] = false;
   }
@@ -366,7 +374,6 @@ static bool b1Other = false, b2Other = false;  // el otro botón se apretó dura
 static bool b1Long = false, b2Long = false;    // el gesto largo ya ocurrió
 static uint32_t eraseFlashUntil = 0;  // la cinta se acaba de borrar
 static bool resetDone = false;         // el reset de B1+B2 ya ocurrió en este gesto
-static uint32_t resetFlashUntil = 0;
 static const uint32_t kResetMs = 3000;
 static const uint32_t kDoubleClickMs = 300;  // dos toques de B1 así de juntos: grabar un loop
 static const uint32_t kRecallMs = 800;       // B1 mantenido: llama a la memoria
@@ -401,7 +408,6 @@ static void ResetControls(uint32_t now) {
   clockArmed = false;
   RefreshLayout();
   Anchor();
-  resetFlashUntil = now + 500;
 }
 // Un loop grabado a mano termina: dura lo que pasó desde el segundo toque. Con
 // clock, se redondea a pulsos enteros.
@@ -954,7 +960,7 @@ int main(void) {
   cpu.Init(hw.SampleRate(), BLOCK);
   engine.Init(hw.SampleRate(), tape_l, tape_r, tapedesigner::kTapeLength);
   for (int i = 0; i < 4; i++)
-    potFilt[i] = potSmooth[i] = prevPot[i] = hw.GetPot(static_cast<Pot>(i));
+    potFilt[i] = potSmooth[i] = hw.GetPot(static_cast<Pot>(i));
   LoadSettings();
   // Al encender, el Feedback vale lo que muestra su pote, no el valor
   // guardado: con el pote abajo no queda realimentación. Los demás parámetros
