@@ -65,7 +65,7 @@ El LED muestra el color del carácter al mover Carácter, con un destello blanco
 |---|---|---|---|
 | 1 (un destello, verde) | Clock, flanco ascendente de 0 a +5 V. Se engancha tras tres pulsos parejos y sigue los cambios de tempo. | Se suma a Position | Time y Fragments se miden en pulsos. Un LFO o una secuencia en CV2 recorren la cinta. |
 | 2 (dos destellos, magenta) | Gate | Lugar en los últimos 5 s de cinta: de 0 a 3 V (3 octavas), en pasos de un semitono | Teclado de microsampling. Cada nota dispara granos desde su lugar y, mientras la tecla sigue abajo, los repite. Las notas bajas leen material más antiguo y las altas el más reciente. Position desplaza el conjunto hacia atrás. |
-| 3 (tres destellos, cian) | Gate | Pitch, 1 V/oct, con 2 V como pitch original | Para tocar pads con un teclado. Forma pasa a ser la envolvente de la nota: ataque largo hacia la izquierda, caída larga hacia la derecha. |
+| 3 (tres destellos, cian) | Gate | Pitch, 1 V/oct, con 2 V como pitch original | Para tocar pads con un teclado. Forma pasa a ser la envolvente de la nota: a la izquierda es percusiva con cola larga, al centro casi cuadrada y a la derecha con ataque largo y cola corta. |
 
 En los modos 2 y 3 los granos nacen solo con el gate, no se lee el clock, el largo lo fija Fragments y la velocidad es fija. Solo suenan granos, así que Balance debe estar hacia ellos. El gate sube sobre 1,5 V y baja bajo 1 V. Está pensado para un Keystep estándar.
 

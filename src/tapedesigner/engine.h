@@ -104,10 +104,10 @@ struct Params {
       recorded by hand, B1 double click). 0 leaves it to Time. */
   float loop_samples = 0.f;
   // The envelope of the held keys on the fragments (the module's pitch mode,
-  // for pads): 0.5 a short attack and release, towards 0 the attack gets
-  // longer (up to 2 s) and the release stays short, towards 1 the release gets
-  // longer and the attack stays short. The key sustains while it is held.
-  // Negative: no envelope, the fragments sound as they are born.
+  // for pads), a morph (2026-12-01, JKO): at 0 percussive with a long tail (5 ms
+  // attack, 2 s release), at 0.5 almost square (10 ms and 15 ms), at 1 a long
+  // attack and a short tail (1.5 s and 30 ms). The key sustains while it is
+  // held. Negative: no envelope, the fragments sound as they are born.
   float note_env = -1.f;
   // Where a key's place (0..1) lands: 0, on the stretch that repeats (the
   // delay time, or the frozen loop). Over 0, on the last this many seconds of
@@ -712,6 +712,22 @@ class Engine {
     const float lim_release = 1.f - expf(-1.f / (0.08f * sample_rate_));
     constexpr float kLimitThreshold = 0.5f;
     constexpr float kLimitMakeup = 1.26f;
+    // The note envelope's times, in seconds, once per block: percussive with a
+    // long tail on the left, almost square at the centre, a long attack and a
+    // short tail on the right (each stretch moves in a straight line in log).
+    float attack = 0.01f, release = 0.015f;
+    if (params_.note_env >= 0.f) {
+      const float env = params_.note_env;
+      if (env < 0.5f) {
+        const float t = 2.f * env;
+        attack = 0.005f * powf(2.f, t);
+        release = 2.f * powf(0.0075f, t);
+      } else {
+        const float t = 2.f * (env - 0.5f);
+        attack = 0.01f * powf(150.f, t);
+        release = 0.015f * powf(2.f, t);
+      }
+    }
     for (size_t i = 0; i < size; i++) {
       // Clock, measured here so it is sample accurate.
       since_clock_++;
@@ -765,11 +781,6 @@ class Engine {
       ProcessFragments(wobble * SpreadPlace(), grains);
       if (params_.note_env >= 0.f) {
         // Attack while a key is held, release when none is.
-        const float env = params_.note_env;
-        const float centre = 0.01f;
-        const float longer = 200.f;  // 10 ms to 2 s
-        const float attack = env < 0.5f ? centre * powf(longer, (0.5f - env) / 0.5f) : centre;
-        const float release = env > 0.5f ? centre * powf(longer, (env - 0.5f) / 0.5f) : centre;
         bool key_down = false;
         for (int k = 0; k < holding_; k++) key_down = key_down || held_[k].down;
         if (key_down) {

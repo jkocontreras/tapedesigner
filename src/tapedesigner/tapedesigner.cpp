@@ -34,7 +34,6 @@
  * original o neutral; violeta fijo con la velocidad en STOP; destellos blancos mientras se
  * guarda la memoria.
  *
- * 2026-11-29: sale el modo Loop (las dos caras); queda en Max for Live.
  */
 #include <cmath>
 #include <cstdint>
