@@ -57,7 +57,7 @@ constexpr int kMaxTriggers = 32;  // fragments from the keys, waiting to be born
 constexpr int kMaxHeld = 16;
 // How far Position reaches back on the tape, frozen or not (JKO, 2026-11-13:
 // the whole 30 s made every 1 % a jump of 0.15 s, too coarse to navigate;
-// "quisiera probar con solamente 5 segundos y ver"). The tape still keeps
+// "I would like to try with only 5 seconds and see"). The tape still keeps
 // 30 s, for Time.
 constexpr float kPositionSeconds = 5.f;      // keys held down at once, each looping its place
 
@@ -1387,7 +1387,7 @@ class Engine {
 
   static constexpr float kDensityNormal = 0.75f;
   // Up to twice the normal overlap (four at once). Three times (six) crackled
-  // and then froze the Daisy (JKO, 2026-11-29: "hay que bajar density").
+  // and then froze the Daisy (JKO, 2026-11-29: "density has to come down").
   static constexpr float kDensityMost = 2.f;
   // Frozen, the most fragments at once, whatever Fragments and Density say.
   static constexpr float kMaxPadOverlap = 8.f;
@@ -1647,7 +1647,7 @@ class Engine {
       // (2026-12-01, JKO): slower, faster or backwards, like the loop. The
       // speed of the moment is kept, so the ones already sounding finish as
       // they were. Near STOP they are born quieter and at STOP none is born,
-      // like a stopped tape (JKO: "los granos en stop no deberían sonar").
+      // like a stopped tape (JKO: "grains at stop should not sound").
       stop_share = fminf(1.f, fabsf(loop_speed_) / kStopFade);
       if (stop_share < 0.01f) return recipe.length;
       const float magnitude = fmaxf(fabsf(loop_speed_), kGrainSpeedFloor);
@@ -1961,7 +1961,7 @@ class Engine {
 
   /** How many steps fail. The pad picks the character, Accidents how much
       of it: at 0 nothing fails, clean whatever the pad says (JKO,
-      2026-11-13: "Intensity 0 para mí es Clean", Intensity being Accidents now); all the way, the
+      2026-11-13: "Intensity 0 is Clean for me", Intensity being Accidents now); all the way, the
       character's own density plus up to 65 % more (as Accidents at 100 %
       always was). Clean stays clean. */
   /** How deep the accidents go, 0.1 at the bottom of Intensity to 0.45 at the top

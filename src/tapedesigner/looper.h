@@ -1,9 +1,9 @@
 #pragma once
 /**
  * The cassette: a snapshot of what Tapedesigner just played, which becomes
- * its input (JKO, 2026-11-12/13: "como una grabación loopeada... es como una
- * foto"; "el loop se vuelve entrada, ya que corta el in. Y luego puedes
- * reprocesarlo y volver a grabar el buffer": experiments like Alvin Lucier's
+ * its input (JKO, 2026-11-12/13: "like a looped recording... it is like a
+ * photo"; "the loop becomes the input, since it cuts the in. And then you can
+ * reprocess it and record the buffer again": experiments like Alvin Lucier's
  * or degrading tape loops).
  *
  * Like choosing a cassette (JKO, 2026-11-13). The output is always being
