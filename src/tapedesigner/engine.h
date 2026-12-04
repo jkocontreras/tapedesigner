@@ -37,6 +37,18 @@ constexpr int kMaxFragments = 32;  // S (stereo) takes two per fragment
 #define TAPEDESIGNER_ACTIVE_LIMIT kMaxFragments
 #endif
 constexpr int kActiveLimit = TAPEDESIGNER_ACTIVE_LIMIT;
+// How much quieter the far side of a fragment gets at the edge of Spread
+// (0.35 = 35 %). The delay between sides is fixed; this level difference is
+// what opens the stereo. The module defines a higher one.
+#ifndef TAPEDESIGNER_PAN_LEVEL
+#define TAPEDESIGNER_PAN_LEVEL 0.35f
+#endif
+constexpr float kPanLevel = TAPEDESIGNER_PAN_LEVEL;
+// Frozen, the slowest a fragment reads (share of normal speed) while it still
+// sounds, and the loop speed below which the new ones fade out to silence.
+constexpr float kGrainSpeedFloor = 0.05f;
+constexpr float kStopFade = 0.15f;
+constexpr float kCvFadeSeconds = 0.006f;  // frozen: crossfade of a CV jump
 constexpr float kPadOverlap = 3.f;  // frozen: fragments at once, at least
 constexpr float kOverlap = 2.f;     // otherwise: back to back, crossfaded
 constexpr int kPatternSteps = 16;
@@ -1046,6 +1058,7 @@ class Engine {
     scrub_back_ = PositionBack(ScrubSpan(), PotPosition());
     cv_jump_ = cv_target_ = CvJump(ScrubSpan());
     jump_gain_ = 1.f;
+    cv_mix_ = 1.f;
     loop_start_ = LatestStart() - scrub_back_;
     drag_gain_ = 1.f;
   }
@@ -1133,25 +1146,31 @@ class Engine {
     // its start, gliding like the delay does.
     // The CV part of Position does not drag: it jumps, through a dip of about
     // 2 ms down and 2 ms up so it does not click. Small moves follow at once.
+    // Since 2026-12-01 (JKO: a sample and hold on CV2 clicked at every step)
+    // a big jump is a crossfade of about 6 ms between the old place and the
+    // new one, instead of a dip to silence. While it lasts, CV2 is not read.
     cv_target_ = CvJump(span);
     const double step_jump = fabs(cv_target_ - cv_jump_);
-    const float ramp = 1.f / (0.002f * sample_rate_);
-    if (step_jump <= 48.0) {
+    if (cv_mix_ < 1.f) {
+      cv_mix_ = fminf(1.f, cv_mix_ + 1.f / (kCvFadeSeconds * sample_rate_));
+    } else if (step_jump <= 48.0) {
       cv_jump_ = cv_target_;
-      jump_gain_ = fminf(1.f, jump_gain_ + ramp);
     } else {
-      jump_gain_ -= ramp;
-      if (jump_gain_ <= 0.f) {
-        jump_gain_ = 0.f;
-        cv_jump_ = cv_target_;
+      cv_from_ = cv_jump_;
+      cv_jump_ = cv_target_;
+      cv_mix_ = 0.f;
+    }
+    jump_gain_ = 1.f;
+    auto start_for = [&](double cv) {
+      double back = scrub_back_ + cv;
+      if (span > 0.0) {
+        back = fmod(back, span);
+        if (back < 0.0) back += span;
       }
-    }
-    double back = scrub_back_ + cv_jump_;
-    if (span > 0.0) {
-      back = fmod(back, span);
-      if (back < 0.0) back += span;
-    }
-    loop_start_ = LatestStart() - back;
+      return LatestStart() - back;
+    };
+    loop_start_ = start_for(cv_jump_);
+    const double old_start = cv_mix_ < 1.f ? start_for(cv_from_) : loop_start_;
     const float drag = static_cast<float>(fabs(step));
     const float duck = fmaxf(0.25f, 1.f / (1.f + 0.6f * drag));
     // Down quickly, back up gently once the pot rests.
@@ -1176,11 +1195,19 @@ class Engine {
     const float into_fade = backwards ? fade - loop_phase_
                                       : loop_phase_ - (loop_length_ - fade);
     const double seam = backwards ? loop_length_ : -loop_length_;
-    for (int c = 0; c < 2; c++) {
-      float y = tape_.Read(c, at);
+    const double old_at = old_start + loop_phase_ - wobble;
+    auto read = [&](int c, double where) {
+      float y = tape_.Read(c, where);
       if (into_fade > 0.f) {
         const float w = into_fade / fade;
-        y = y * (1.f - w) + tape_.Read(c, at + seam) * w;
+        y = y * (1.f - w) + tape_.Read(c, where + seam) * w;
+      }
+      return y;
+    };
+    for (int c = 0; c < 2; c++) {
+      float y = read(c, at);
+      if (cv_mix_ < 1.f) {
+        y = sqrtf(cv_mix_) * y + sqrtf(1.f - cv_mix_) * read(c, old_at);
       }
       out[c] = y * drag_gain_ * jump_gain_;
     }
@@ -1614,11 +1641,23 @@ class Engine {
       recipe.length = centre * exp2f(spread * random_.Bipolar());
     }
     recipe.speed = exp2f((PickSemitones() + params_.pitch) / 12.f);
+    float stop_share = 1.f;
+    if (frozen_) {
+      // Frozen, each fragment is born with the speed the loop is playing at
+      // (2026-12-01, JKO): slower, faster or backwards, like the loop. The
+      // speed of the moment is kept, so the ones already sounding finish as
+      // they were. Near STOP they are born quieter and at STOP none is born,
+      // like a stopped tape (JKO: "los granos en stop no deberían sonar").
+      stop_share = fminf(1.f, fabsf(loop_speed_) / kStopFade);
+      if (stop_share < 0.01f) return recipe.length;
+      const float magnitude = fmaxf(fabsf(loop_speed_), kGrainSpeedFloor);
+      recipe.speed *= loop_speed_ < 0.f ? -magnitude : magnitude;
+    }
     recipe.drift = 0.f;
     recipe.wow = 0.f;
     recipe.cut_at = recipe.cut_length = 0.f;
     recipe.start = start;
-    const float gain = level / overlap;  // Start evens it out by the window's shape
+    const float gain = stop_share * level / overlap;  // Start evens it out by the window's shape
 
     // The error pattern decides this fragment's accident. In S each channel
     // has its own: the right one takes the step half a pattern away, so the
@@ -1781,8 +1820,8 @@ class Engine {
     const float lag = fabsf(pan) * 0.0008f * sample_rate_;
     f->lag_l = pan > 0.f ? lag : 0.f;
     f->lag_r = pan < 0.f ? lag : 0.f;
-    f->gain_l = pan > 0.f ? 1.f - 0.35f * pan : 1.f;
-    f->gain_r = pan < 0.f ? 1.f + 0.35f * pan : 1.f;
+    f->gain_l = pan > 0.f ? 1.f - kPanLevel * pan : 1.f;
+    f->gain_r = pan < 0.f ? 1.f + kPanLevel * pan : 1.f;
     // In S, each track plays on its own channel only.
     if (side == 0) f->gain_r = 0.f;
     if (side == 1) f->gain_l = 0.f;
@@ -1845,8 +1884,10 @@ class Engine {
       const float window = Window(f);
       if (window > 0.f) {
         const double at = f.position - wobble;
-        out[0] += window * f.gain_l * tape_.Read(0, at - f.lag_l);
-        out[1] += window * f.gain_r * tape_.Read(1, at - f.lag_r);
+        // In LR each track plays on one channel only (the other gain is 0):
+        // reading the other would cost the same and add nothing.
+        if (f.gain_l != 0.f) out[0] += window * f.gain_l * tape_.Read(0, at - f.lag_l);
+        if (f.gain_r != 0.f) out[1] += window * f.gain_r * tape_.Read(1, at - f.lag_r);
         if (f.wow > 0.f) {
           // The faintest hiss, shaped by the fragment, as tape rubbing.
           out[0] += window * 0.002f * random_.Bipolar();
@@ -1923,11 +1964,12 @@ class Engine {
       2026-11-13: "Intensity 0 para mí es Clean", Intensity being Accidents now); all the way, the
       character's own density plus up to 65 % more (as Accidents at 100 %
       always was). Clean stays clean. */
-  /** How deep the accidents go, 0.2 at the bottom of Intensity to 0.7 at the top
+  /** How deep the accidents go, 0.1 at the bottom of Intensity to 0.45 at the top
       (JKO: Intensity is a depth more than a frequency; and they are details
       that happen now and then, they must never wreck a loop, so even the top
-      is not a full depth). */
-  float AccidentDepth() const { return 0.2f + 0.5f * params_.accidents; }
+      is not a full depth). 2026-12-03 (JKO): they felt too strong, it was
+      0.2 to 0.7. */
+  float AccidentDepth() const { return 0.1f + 0.35f * params_.accidents; }
 
   float Density(float amount) const {
     if (density_ <= 0.f) return 0.f;
@@ -2205,7 +2247,9 @@ class Engine {
   double scrub_back_ = 0.0;  // frozen: how far back Position has gone
   double cv_jump_ = 0.0;     // frozen: what the CV of Position adds, applied
   double cv_target_ = 0.0;   // ...and what it asks for now
-  float jump_gain_ = 1.f;    // the dip while the CV jumps
+  float jump_gain_ = 1.f;    // 1 (it was the dip while the CV jumped)
+  double cv_from_ = 0.0;     // the place the CV came from, while it fades
+  float cv_mix_ = 1.f;       // 0..1: how much of the new place sounds
   float loop_speed_ = 1.f;   // frozen: the speed the loop is playing at now
   float note_level_ = 0.f;   // the envelope of the held keys
   float drag_gain_ = 1.f;    // frozen: the loop ducks while it is dragged

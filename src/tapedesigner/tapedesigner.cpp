@@ -44,6 +44,9 @@
 #include "daisysp.h"
 // Granos que pueden sonar a la vez en el módulo (el motor admite 32).
 #define TAPEDESIGNER_ACTIVE_LIMIT 20
+// Diferencia de volumen entre lados de cada grano en el borde de Spread
+// (el motor trae 0,35, que es lo que usa Max).
+#define TAPEDESIGNER_PAN_LEVEL 0.7f
 #include "engine.h"
 
 using namespace daisy;
@@ -234,8 +237,14 @@ static void BuildParams(tapedesigner::Params* p) {
   // Un pote no llega a 0 exacto: el primer 3 % del recorrido es 0, y desde ahí
   // sube parejo hasta 1, así que el mínimo no deja realimentación.
   p->feedback = fmaxf(0.f, (param[P_FEEDBACK] - 0.03f) / 0.97f);
-  p->balance = param[P_BALANCE];
-  cv2Filt += 0.1f * (hw.GetCv(CV_2) - cv2Filt);
+  // Un pote no llega a 0 ni a 1 exactos: con 0,99 el eco sigue a -40 dB bajo los
+  // granos. Los últimos 3 % de cada lado valen el extremo, sin saltos.
+  p->balance = Clamp((param[P_BALANCE] - 0.03f) / 0.94f, 0.f, 1.f);
+  // Un escalón (un S&H) pasa de golpe: el filtro solo suaviza el ruido, porque
+  // su cola llegaba al motor como muchos saltos pequeños y sonaba a ruido.
+  const float cv2Raw = hw.GetCv(CV_2);
+  if (fabsf(cv2Raw - cv2Filt) > 0.03f) cv2Filt = cv2Raw;
+  else cv2Filt += 0.1f * (cv2Raw - cv2Filt);
   cv2Latch = Latch(cv2Latch, cv2Filt);
   // Con el modo de clock, CV2 se suma a Position; en los modos de gate, CV2 es
   // el lugar o el pitch y Position es solo el pote.
@@ -917,6 +926,7 @@ void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer out,
   }
   tapedesigner::Params p = sParams;
   p.freeze = sFrozen;
+  p.stereo = true;  // como M/LR de Max: cada canal con su propio accidente
   p.loop_samples = sFrozen ? sLoopSamples : 0.f;
   engine.SetParams(p);
 
