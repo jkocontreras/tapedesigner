@@ -1,5 +1,7 @@
 # Tapedesigner para Carciofo, guía rápida
 
+English version: [GUIA_RAPIDA.en.md](GUIA_RAPIDA.en.md)
+
 Delay de cinta granular. El módulo sale 100 % efecto, sin mezcla con la señal original. Se carga `tapedesigner.bin` desde wgd-modular.github.io/carciofo-firmware, en Chrome o Edge.
 
 ## Botones
