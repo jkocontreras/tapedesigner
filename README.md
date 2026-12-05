@@ -1,129 +1,79 @@
-# carciofo-firmware
+# Tapedesigner
 
-A repository to collect different firmwares for the daisy-based Carciofo module, the 6hp successor of the [Löwenzahnhonig](https://github.com/wgd-modular/loewenzahnhonig-firmware). Same four pots and two CV inputs, plus two buttons and an RGB LED.
+Granular tape delay for the [Carciofo](https://github.com/wgd-modular/carciofo-firmware) Eurorack module (Daisy Seed), also available as a Max for Live device. The same sound engine (`src/tapedesigner/engine.h`) runs in the firmware, in the Max object and in a desktop simulator.
 
-<img src="media/carciofo.jpg" height="500">
+Versión en español más abajo.
 
+## What it does
 
-## Flash your module
+The module outputs 100 % effect. A tape that is always recording feeds a delay and a grain engine; Freeze holds the last seconds of tape, and a loop can be recorded by hand. It has four modes (Delay, Grains, Grains 2, Tape) on four pots, three CV input modes (clock, gate + place, gate + pitch), nine "accident" characters, a filter on the output and a loop memory saved to flash.
 
-Flash your module straight from the browser with the [Carciofo web flasher](https://wgd-modular.github.io/carciofo-firmware/). Open it in Google Chrome or Edge, connect the Daisy Seed over USB, hold BOOT and tap RESET to enter the bootloader, then pick a firmware and press flash. It lists every firmware of the latest release together with its controls, and can also flash a local `.bin` you built yourself.
+## Where things are
 
-Prefer to grab the raw binaries? Every firmware is pre-compiled and attached to the [latest release](https://github.com/wgd-modular/carciofo-firmware/releases/latest).
+| What | Where |
+|---|---|
+| Firmware for the module | [`src/tapedesigner`](src/tapedesigner) |
+| Quick guide | [`GUIA_RAPIDA.en.md`](src/tapedesigner/GUIA_RAPIDA.en.md) (English), [`GUIA_RAPIDA.md`](src/tapedesigner/GUIA_RAPIDA.md) (Spanish) |
+| Design notes | [`DISENO.md`](src/tapedesigner/DISENO.md) (Spanish) |
+| Max for Live device | [`max/tapedesigner`](max/tapedesigner), see [`README.en.md`](max/tapedesigner/README.en.md) |
+| Desktop simulator (macOS) | [`sim/tapedesigner`](sim/tapedesigner), see [`README.en.md`](sim/tapedesigner/README.en.md) |
 
+## Build and flash the module
 
-## Manual
+The toolchain (ARM GCC, make, python) is managed with [pixi](https://pixi.sh):
 
-The [Carciofo manual](https://github.com/wgd-modular/carciofo-firmware/releases/latest/download/carciofo-manual.pdf) is a PDF covering the module itself, how to flash it and every firmware of the latest release with all its controls. It is built from this repository, so it always matches the firmwares it comes with.
-
-
-## Controls
-
-One side of the modules front panel has a generic labelling. This table contains a mapping of which control is associated with which pin of the daisy seed.
-
-| **Control** | **Daisy Pin** |
-|------------ | ------------- |
-| P1          | A0            |
-| P2          | A1            |
-| P3          | A2            |
-| P4          | A3            |
-| CV1         | A4            |
-| CV2         | A5            |
-| B1          | D6            |
-| B2          | D7            |
-| LED         | D5            |
-
-
-# Compilation
-
-This step is only required if you want to modify a firmware or create your own. The firmwares depend on the `libDaisy` and `DaisySP` development libraries by Electro-Smith. These are added as submodules to this repository and are most easily fetched when initially cloning the repository as follows:
-
-```shell
-git clone --recursive https://github.com/wgd-modular/carciofo-firmware
+```sh
+pixi run build tapedesigner
 ```
 
-If you cloned without `--recursive`, fetch them afterwards with `git submodule update --init --recursive`.
+This leaves `src/tapedesigner/build/tapedesigner.bin`. With the Daisy in DFU mode (hold BOOT, tap RESET):
 
-Everything else, the ARM GCC toolchain, `make` and Python included, is managed by [pixi](https://pixi.sh), so nothing has to be installed system-wide apart from pixi itself. It works the same on Linux and macOS (Intel and Apple Silicon); on Windows use WSL. To compile all firmwares run:
-
-```shell
-pixi run build
+```sh
+dfu-util -a 0 -s 0x08000000:leave -D src/tapedesigner/build/tapedesigner.bin -d 0483:df11
 ```
 
-The first run sets up the toolchain and compiles both libraries, later runs reuse them. To compile one specific firmware, pass its name:
+The final message "Error during download get_status" appears when the board restarts and is expected. The `.bin` can also be loaded with the [Carciofo web flasher](https://wgd-modular.github.io/carciofo-firmware/) using its "local .bin" option.
 
-```shell
-pixi run build reverb
+## Credits and license
+
+This repository started as a fork of [wgd-modular/carciofo-firmware](https://github.com/wgd-modular/carciofo-firmware), which provides the panel library (`lib/carciofo.h`), the build setup and the other firmwares for the module. Its original README is kept as [`README.carciofo.md`](README.carciofo.md). Tapedesigner is an independent firmware. MIT license, see [`LICENSE`](LICENSE).
+
+---
+
+# Tapedesigner (español)
+
+Delay de cinta granular para el módulo Eurorack [Carciofo](https://github.com/wgd-modular/carciofo-firmware) (Daisy Seed), disponible también como dispositivo de Max for Live. El mismo motor de sonido (`src/tapedesigner/engine.h`) corre en el firmware, en el objeto de Max y en un simulador de escritorio.
+
+## Qué hace
+
+El módulo sale 100 % efecto. Una cinta que siempre graba alimenta un delay y un motor de granos; Freeze retiene los últimos segundos de cinta y se puede grabar un loop a mano. Tiene cuatro modos (Delay, Granos, Granos 2, Cinta) repartidos en cuatro potes, tres modos de entradas de CV (clock, gate + lugar, gate + pitch), nueve caracteres de accidentes, un filtro a la salida y una memoria del loop guardada en la flash.
+
+## Dónde está cada cosa
+
+| Qué | Dónde |
+|---|---|
+| Firmware del módulo | [`src/tapedesigner`](src/tapedesigner) |
+| Guía rápida | [`GUIA_RAPIDA.md`](src/tapedesigner/GUIA_RAPIDA.md) (español), [`GUIA_RAPIDA.en.md`](src/tapedesigner/GUIA_RAPIDA.en.md) (inglés) |
+| Notas de diseño | [`DISENO.md`](src/tapedesigner/DISENO.md) |
+| Dispositivo de Max for Live | [`max/tapedesigner`](max/tapedesigner), ver [`README.md`](max/tapedesigner/README.md) |
+| Simulador de escritorio (macOS) | [`sim/tapedesigner`](sim/tapedesigner), ver [`README.md`](sim/tapedesigner/README.md) |
+
+## Compilar y cargar en el módulo
+
+La cadena de compilación (ARM GCC, make, python) se administra con [pixi](https://pixi.sh):
+
+```sh
+pixi run build tapedesigner
 ```
 
-This places the firmware in `src/reverb/build/reverb.bin`, ready for the web flasher. `pixi run build-libs` only rebuilds the libraries, and `pixi run clean` removes all build output again.
+Deja `src/tapedesigner/build/tapedesigner.bin`. Con la Daisy en modo DFU (mantén BOOT y toca RESET):
 
-The manual is built in the same way, with its own small environment, into `manual/build/carciofo-manual.pdf`:
-
-```shell
-pixi run manual
+```sh
+dfu-util -a 0 -s 0x08000000:leave -D src/tapedesigner/build/tapedesigner.bin -d 0483:df11
 ```
 
-When working on a single firmware it can be handy to drop into the environment with `pixi shell` and call `make` inside the firmware's folder directly.
+El aviso final "Error during download get_status" aparece cuando la placa se reinicia y es normal. El `.bin` también se puede cargar con el [flasher web de Carciofo](https://wgd-modular.github.io/carciofo-firmware/), con su opción de `.bin` local.
 
+## Créditos y licencia
 
-## Writing a firmware
-
-`lib/carciofo.h` covers the panel so that a firmware does not have to repeat the ADC setup, the button debouncing and the LED timing every time:
-
-```cpp
-#include "../../lib/carciofo.h"
-
-using namespace daisy;
-using namespace carciofo;
-
-Carciofo hw;
-float gain;
-
-void AudioCallback(AudioHandle::InputBuffer in, AudioHandle::OutputBuffer out,
-                   size_t size) {
-  for (size_t i = 0; i < size; i++) {
-    out[0][i] = in[0][i] * gain;
-    out[1][i] = in[1][i] * gain;
-  }
-}
-
-int main(void) {
-  hw.Init();
-  hw.StartAudio(AudioCallback);
-
-  while (1) {
-    hw.ProcessControls();
-    gain = hw.button[BUTTON_1].Pressed() ? 0.f : hw.GetPotWithCv(POT_1, CV_1);
-    hw.led.SetHsv(0.33f, 1.f, gain);
-    System::Delay(1);
-  }
-}
-```
-
-`ProcessControls()` debounces both buttons and pushes the staged LED colour, so it belongs at the top of the main loop. `GetPot()` and `GetCv()` hand back 0 to 1, `GetPotWithCv()` sums the two and clamps. The CV inputs take 0 V to +5 V: 0 V reads as 0 and +5 V as 1. Negative voltages and an unpatched jack read as 0, so a CV summed onto a pot adds nothing until something is patched. The buttons are plain libDaisy `Switch` objects, the LED takes either RGB or HSV.
-
-Settings that should survive a power cycle go through `lib/settings.h`. A firmware describes them in a small struct, loads it once at power up and keeps it up to date in the main loop; saving happens on its own two seconds after the last change, and holding both buttons while powering up brings back the defaults:
-
-```cpp
-struct Saved {
-  int32_t mode;
-  bool operator==(const Saved& o) const { return mode == o.mode; }
-};
-Settings<Saved> settings;
-
-settings.Init(hw, SLOT_MYFIRMWARE, 1, Saved{0});  // before StartAudio()
-mode = settings.Get().mode;
-
-settings.Get().mode = mode;            // in the main loop
-settings.Process();
-```
-
-Every firmware has its own slot in the flash, so a new firmware adds one to `SettingsSlot` in `lib/settings.h`. Save what the knobs cannot show, like modes and the values on held layers, and let the main layer follow the pots.
-
-
-## Contributing
-
-New firmwares for the Carciofo module are always very welcome. Feel free to open a PR anytime. Each new firmware should be located in a new sub-folder with the same name as the `.cpp` file together with a `README.md` file telling users about the controls and other possibly interesting stuff.
-
-That README also becomes the firmware's chapter in the manual, no extra work needed. The first `#` heading is taken as the firmware's name, any text before the first `##` heading as its introduction, and every `##` heading becomes a section of the chapter. A section called `## Controls` with a table of the controls is shown on the web flasher too and gets highlighted in the manual. Who worked on a firmware and when it last changed is read from the git history of its folder, co-authors included.
+Este repositorio nació como fork de [wgd-modular/carciofo-firmware](https://github.com/wgd-modular/carciofo-firmware), que aporta la librería del panel (`lib/carciofo.h`), la configuración de compilación y los otros firmwares del módulo. Su README original queda como [`README.carciofo.md`](README.carciofo.md). Tapedesigner es un firmware independiente. Licencia MIT, ver [`LICENSE`](LICENSE).
