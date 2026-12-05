@@ -14,7 +14,6 @@ The module outputs 100 % effect. A tape that is always recording feeds a delay a
 |---|---|
 | Firmware for the module | [`src/tapedesigner`](src/tapedesigner) |
 | Quick guide | [`GUIA_RAPIDA.en.md`](src/tapedesigner/GUIA_RAPIDA.en.md) (English), [`GUIA_RAPIDA.md`](src/tapedesigner/GUIA_RAPIDA.md) (Spanish) |
-| Design notes | [`DISENO.md`](src/tapedesigner/DISENO.md) (Spanish) |
 | Max for Live device | [`max/tapedesigner`](max/tapedesigner), see [`README.en.md`](max/tapedesigner/README.en.md) |
 | Desktop simulator (macOS) | [`sim/tapedesigner`](sim/tapedesigner), see [`README.en.md`](sim/tapedesigner/README.en.md) |
 
@@ -54,7 +53,6 @@ El módulo sale 100 % efecto. Una cinta que siempre graba alimenta un delay y un
 |---|---|
 | Firmware del módulo | [`src/tapedesigner`](src/tapedesigner) |
 | Guía rápida | [`GUIA_RAPIDA.md`](src/tapedesigner/GUIA_RAPIDA.md) (español), [`GUIA_RAPIDA.en.md`](src/tapedesigner/GUIA_RAPIDA.en.md) (inglés) |
-| Notas de diseño | [`DISENO.md`](src/tapedesigner/DISENO.md) |
 | Dispositivo de Max for Live | [`max/tapedesigner`](max/tapedesigner), ver [`README.md`](max/tapedesigner/README.md) |
 | Simulador de escritorio (macOS) | [`sim/tapedesigner`](sim/tapedesigner), ver [`README.md`](sim/tapedesigner/README.md) |
 

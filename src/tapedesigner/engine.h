@@ -7,7 +7,7 @@
 #include "Utility/dsp.h"
 
 /*
- * Tapedesigner's DSP engine, a granular tape delay. The design is in DISENO.md.
+ * Tapedesigner's DSP engine, a granular tape delay.
  *
  * Portable on purpose: it only depends on DaisySP's dsp.h, so the very same
  * file runs in the firmware and in the desktop simulator (sim/tapedesigner). The

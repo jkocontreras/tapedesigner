@@ -1,7 +1,7 @@
 /*
  * Tapedesigner for the Carciofo.
  * The sound lives in engine.h; this file reads the panel and hands it over.
- * Panel and LED design: DISENO.md. Usage guide: GUIA_RAPIDA.md.
+ * Usage guide: GUIA_RAPIDA.md (Spanish), GUIA_RAPIDA.en.md (English).
  *
  * Four modes (B2, short press, cycles through them; B1 is always Freeze):
  *   Delay      P1 Time       P2 Feedback  P3 Balance    P4 Position
