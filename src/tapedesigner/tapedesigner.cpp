@@ -3,12 +3,11 @@
  * The sound lives in engine.h; this file reads the panel and hands it over.
  * Usage guide: GUIA_RAPIDA.md (Spanish), GUIA_RAPIDA.en.md (English).
  *
- * Four modes (B2, short press, cycles through them; B1 is always Freeze):
+ * Three pages (B2, short press, cycles through them; B1 is always Freeze):
  *   Delay      P1 Time       P2 Feedback  P3 Balance    P4 Position
  *              with Freeze (Feedback has no effect): P2 becomes the loop speed
- *   Grains     P1 Fragments  P2 Density   P3 Spread     P4 Position
- *   Grains 2   P1 Pitch      P2 Intervals P3 Shape      P4 Balance
- *   Tape       P1 Character  P2 Intensity P3 Tape Sat.  P4 Filter
+ *   Grains     P1 Fragments  P2 Density   P3 Spread     P4 Pitch
+ *   Tape       P1 Character  P2 Reverb    P3 Tape Sat.  P4 Filter
  *
  * Buttons:
  *   B1: tap = Freeze; double tap = back to live and record a loop (another tap closes it);
@@ -21,7 +20,7 @@
  * CV inputs (three modes):
  *   1: CV1 clock (locks after three even pulses), CV2 is added to Position.
  *   2: CV1 gate, CV2 place within the last 5 s of tape.
- *   3: CV1 gate, CV2 pitch (1 V/oct); Shape is the note envelope.
+ *   3: CV1 gate, CV2 pitch (1 V/oct); the note envelope is fixed.
  *
  * Pots: the pot is the value, with a transition of about 150 ms when it moves. Pitch, loop
  * speed, Position and Filter use pickup: the value does not change until the pot
@@ -30,9 +29,9 @@
  * Freeze: loop speed starts at x1 forward each time it is engaged; STOP at the center,
  * reverse toward the left, x2 at the extremes. Grains are born where the loop is.
  *
- * LED: mode color; white when Pitch, speed, Intervals or Filter are at their original
- * or neutral value; steady violet with the speed at STOP; white flashes while the
- * memory is being saved.
+ * LED: page color; white when Pitch, speed, Character or Filter are at their original
+ * or neutral value; Freeze breathes yellow to orange on the Delay page only; steady violet
+ * with the speed at STOP (Delay page); white flashes while the memory is being saved.
  *
  */
 #include <cmath>
@@ -58,7 +57,7 @@ static tapedesigner::Engine engine;
 static float DSY_SDRAM_BSS tape_l[tapedesigner::kTapeLength];
 static float DSY_SDRAM_BSS tape_r[tapedesigner::kTapeLength];
 
-enum Mode { MODE_DELAY = 0, MODE_GRANOS = 1, MODE_GRANOS2 = 2, MODE_CINTA = 3, kNumModes = 4 };
+enum Mode { MODE_DELAY = 0, MODE_GRANOS = 1, MODE_CINTA = 2, kNumModes = 3 };
 
 // The main loop owns the controls; the callback only reads them.
 static tapedesigner::Params sParams;
@@ -85,28 +84,26 @@ static volatile float sGatePlace = 0.5f;  // place within the span for the gate 
 static volatile float sMeterIn = 0.f;
 static volatile float sMeterOut = 0.f;
 
-// The 15 values, one per parameter. Each mode spreads four of them over the
-// pots; the ones that repeat (Position, Balance, Time, Feedback) share a value.
+// The 13 values, one per parameter. Each page spreads four of them over the
+// pots; the ones that repeat (Time, Feedback, Balance, Position) share a value.
 enum Param {
   P_TIME, P_FEEDBACK, P_BALANCE, P_TAPE,
   P_FRAGMENTS, P_DENSITY, P_PITCH, P_SPREAD,
-  P_CHARACTER, P_ACCIDENTS, P_INTERVALS, P_POSITION,
-  P_LOOPSPEED, P_SHAPE, P_FILTER, P_COUNT
+  P_CHARACTER, P_POSITION, P_LOOPSPEED, P_FILTER,
+  P_REVERB, P_COUNT
 };
 static float param[P_COUNT] = {0.6f, 0.4f, 0.5f, 0.3f,   // time feedback balance tape
                                0.4f, 0.75f, 0.5f, 0.5f,  // fragments density pitch spread
-                               0.0f, 0.0f, 0.5f, 0.5f,   // character accidents intervals position
+                               0.5f, 0.5f,               // character (neutral) position
                                0.75f,                    // Freeze loop speed (x1)
-                               2.f / 3.f,                // grain shape: triangle
-                               0.5f};                    // filtro: neutral
-static const int kNewParams = 2;  // the last two did not exist in settings saved before
+                               0.5f,                     // filtro: neutral
+                               0.0f};                    // reverb
 
-// Which parameter each pot carries, per layout: the four modes and Delay with Freeze.
-static const int kLayout[5][4] = {
+// Which parameter each pot carries, per layout: the three pages and Delay with Freeze.
+static const int kLayout[4][4] = {
     {P_TIME, P_FEEDBACK, P_BALANCE, P_POSITION},
-    {P_FRAGMENTS, P_DENSITY, P_SPREAD, P_POSITION},
-    {P_PITCH, P_INTERVALS, P_SHAPE, P_BALANCE},
-    {P_CHARACTER, P_ACCIDENTS, P_TAPE, P_FILTER},
+    {P_FRAGMENTS, P_DENSITY, P_SPREAD, P_PITCH},
+    {P_CHARACTER, P_REVERB, P_TAPE, P_FILTER},
     // Delay with Freeze: Feedback has no effect, so its pot carries the loop speed.
     {P_TIME, P_LOOPSPEED, P_BALANCE, P_POSITION}};
 static int layout = 0;
@@ -171,7 +168,7 @@ static void Anchor() {
 static uint32_t modeShowUntil = 0;
 
 static int LayoutNow() {
-  if (mode == MODE_DELAY && sFrozen) return 4;
+  if (mode == MODE_DELAY && sFrozen) return 3;
   return mode;
 }
 
@@ -253,9 +250,10 @@ static void BuildParams(tapedesigner::Params* p) {
   p->position_pot = Clamp(param[P_POSITION], 0.f, 1.f);
   p->reverse = false;
   p->fragments = param[P_FRAGMENTS];
-  p->intervals = param[P_INTERVALS];
   p->character = param[P_CHARACTER];
   p->tape_sat = param[P_TAPE];
+  // A pot does not reach exactly 0: the first 3 % of travel is off.
+  p->reverb = Clamp((param[P_REVERB] - 0.03f) / 0.97f, 0.f, 1.f);
   p->pitch = PitchValue() * 24.f - 12.f;
   p->keys_only = cvMode != CVMODE_CLOCK;
   p->place_seconds = cvMode == CVMODE_GATE_PLACE ? 5.f : 0.f;
@@ -272,17 +270,15 @@ static void BuildParams(tapedesigner::Params* p) {
   // A pot does not reach exactly 0: below 3 % it counts as 0, so Spread
   // can really be zero (grains that repeat identically).
   p->spread = param[P_SPREAD] < 0.03f ? 0.f : param[P_SPREAD];
-  p->accidents = param[P_ACCIDENTS];
+  p->accidents = 0.5f;  // Intensity is fixed since 2026-12-16
   p->wet = 1.f;  // the module outputs 100 % effect
-  p->pad = false;
   p->loop_speed = Varispeed(param[P_LOOPSPEED] * 2.f - 1.f);
-  p->grain_shape = Clamp(param[P_SHAPE], 0.f, 1.f);
+  p->grain_shape = 2.f / 3.f;  // triangle, fixed since 2026-12-16
   p->note_env = -1.f;
   if (cvMode == CVMODE_GATE_PITCH) {
-    // Pad mode: Shape is the note envelope (attack on the left,
-    // decay on the right) and the grains always use the soft bell.
-    p->note_env = Clamp(param[P_SHAPE], 0.f, 1.f);
-    p->grain_shape = 2.f / 3.f;
+    // Keyboard mode: a fixed note envelope (between almost square and a long
+    // attack) and the soft bell for the grains.
+    p->note_env = 2.f / 3.f;
   }
   p->filter = Clamp(param[P_FILTER], 0.f, 1.f);
 }
@@ -339,7 +335,7 @@ static void PollGate(uint32_t now) {
 }
 
 // ---------------------------------------------------------------------------
-// Settings that survive power-off: the 15 parameter values.
+// Settings that survive power-off: the 13 parameter values.
 // Holding both buttons at power-on restores factory values.
 // ---------------------------------------------------------------------------
 struct Saved {
@@ -351,12 +347,9 @@ static Settings<Saved> settings;
 static void LoadSettings() {
   Saved d;
   for (int i = 0; i < 16; i++) d.v[i] = i < P_COUNT ? param[i] : 0.f;
-  settings.Init(hw, SLOT_TAPEDESIGNER, 4, d);
+  settings.Init(hw, SLOT_TAPEDESIGNER, 5, d);  // 5: the parameters of 2026-12-16
   const Saved& s = settings.Get();
   for (int i = 0; i < P_COUNT; i++) {
-    // Settings saved before Shape and Filter carry 0 in those places:
-    // the factory value is used.
-    if (i >= P_COUNT - kNewParams && s.v[i] == 0.f) continue;
     param[i] = ValidKnob(s.v[i], param[i]);
   }
 }
@@ -396,13 +389,13 @@ static uint32_t recallFlashUntil = 0, emptyFlashUntil = 0;
 static volatile uint8_t memPhase = 0;
 
 // Reset of all controls (B1 and B2 held 3 s): all parameters
-// to 0, except those whose neutral value is elsewhere (Pitch, Intervals
+// to 0, except those whose neutral value is elsewhere (Pitch, Character
 // and Filter at the center, loop speed at x1). Leaves Freeze and
 // the CV inputs return to clock mode. The tape is not erased.
 static void ResetControls(uint32_t now) {
   for (int i = 0; i < P_COUNT; i++) param[i] = 0.f;
   param[P_PITCH] = 0.5f;
-  param[P_INTERVALS] = 0.5f;
+  param[P_CHARACTER] = 0.5f;
   param[P_FILTER] = 0.5f;
   param[P_LOOPSPEED] = 0.75f;
   frozen = false;
@@ -574,47 +567,28 @@ static void HsvToRgb(float h, float s, float v, float* r, float* g, float* b) {
   *r = rr + m; *g = gg + m; *b = bb + m;
 }
 
-// Families: Delay warm, Grains from blue to turquoise, Grains 2 from turquoise to
-// green, Tape from violet to pink.
+// Families: Delay warm, Grains from blue to turquoise, Tape from violet to pink.
 static float FamilyHue(int m, float t) {
   switch (m) {
     case MODE_DELAY: return 0.16f - 0.12f * t;     // amarillo -> naranjo rojizo
     case MODE_GRANOS: return 0.62f - 0.12f * t;    // azul -> turquesa
-    case MODE_GRANOS2: return 0.50f - 0.17f * t;   // turquesa -> verde
     default: return 0.78f + 0.17f * t;             // violeta -> rosa
   }
 }
 
-// One color per character, in the engine order (Clean, Magnetic, Falted, Cutted,
-// Mechanic, Elastic, Twisted, Degraded, Digital), alternating cool and warm between
-// neighbors so they can be told apart when moving from one to the next. Clean, white.
-static void CharacterColor(int a, float v, float* r, float* g, float* b) {
-  static const float kHue[tapedesigner::kNumAlgorithms] = {
-      0.f,     // Clean: blanco
-      0.06f,   // Magnetic: orange (warm)
-      0.48f,   // Falted: turquoise (cool)
-      0.16f,   // Cutted: yellow (warm)
-      0.76f,   // Mechanic: violet (cool)
-      0.95f,   // Elastic: pink (warm, pastel)
-      0.33f,   // Twisted: green (cool)
-      0.86f,   // Degraded: magenta (warm)
-      0.62f};  // Digital: blue (cool)
-  static const float kSat[tapedesigner::kNumAlgorithms] = {0.f, 1.f, 1.f, 1.f, 1.f, 0.55f, 1.f, 1.f, 1.f};
-  if (a < 0 || a >= tapedesigner::kNumAlgorithms) a = 0;
-  HsvToRgb(kHue[a], kSat[a], v, r, g, b);
+// Character: the color follows the pot without steps. White only at the center (neutral);
+// cool colors on the left (octave down), warm on the right (octave up), more
+// saturated the farther from the center.
+static void CharacterColor(float x, float* r, float* g, float* b) {
+  const float sat = Clamp((fabsf(x - 0.5f) - 0.02f) / 0.1f, 0.f, 1.f);
+  const float hue = x < 0.5f ? 0.50f + 0.33f * (1.f - 2.f * x) : 0.17f - 0.20f * (2.f * x - 1.f);
+  HsvToRgb(hue, sat, 0.8f, r, g, b);
 }
 
-static uint32_t zoneFlashUntil = 0;
-static int lastAlgorithm = 0;
 static float vu = 0.f;  // VU with fast attack and slow decay
 
 static void UpdateLed(uint32_t now) {
   float r = 0, g = 0, b = 0;
-  int alg = engine.algorithm();
-  if (alg != lastAlgorithm) {
-    lastAlgorithm = alg;
-    zoneFlashUntil = now + 150;
-  }
   int which = 0;
   // A pot counts as moved when it is 1 % away from where it was the last
   // time, so a very slow turn is noticed too.
@@ -679,46 +653,29 @@ static void UpdateLed(uint32_t now) {
   } else if (now < modeShowUntil && (!quick || modeShowUntil - now > kModeShowMs - 500)) {
     float t = 0.5f;
     HsvToRgb(FamilyHue(mode, t), 1.f, 0.6f, &r, &g, &b);
-  } else if (any && mode == MODE_CINTA && which == 0) {
-    // Character: a fixed color per character and a white flash when it changes.
-    // Each character has a very different color. Being momentary, they are not
-    // confused with the mode color.
-    if (now < zoneFlashUntil) {
-      r = g = b = 1.f;
-    } else if (alg == tapedesigner::kClean) {
-      r = g = b = 0.15f;
-    } else {
-      CharacterColor(alg, 0.8f, &r, &g, &b);
-    }
-  } else if (any && mode == MODE_CINTA && which == 1) {
-    // Accidents: intensifies the color of the active character; at 0, almost off.
-    float v = param[P_ACCIDENTS];
-    CharacterColor(alg, v < 0.01f ? 0.02f : 0.1f + 0.9f * v, &r, &g, &b);
-    if (alg == tapedesigner::kClean) r = g = b = v < 0.01f ? 0.02f : 0.1f + 0.9f * v;
+  } else if (any && kLayout[layout][which] == P_CHARACTER) {
+    CharacterColor(param[P_CHARACTER], &r, &g, &b);
   } else if (any && ((kLayout[layout][which] == P_PITCH && PitchAtOriginal()) ||
                      (kLayout[layout][which] == P_LOOPSPEED && LoopAtOriginal()) ||
-                     (kLayout[layout][which] == P_FILTER && fabsf(param[P_FILTER] - 0.5f) < 0.02f) ||
-                     (kLayout[layout][which] == P_INTERVALS && fabsf(param[P_INTERVALS] - 0.5f) < 0.02f))) {
-    r = g = b = 1.f;  // Pitch or speed at the original value, filter and Intervals neutral
+                     (kLayout[layout][which] == P_FILTER && fabsf(param[P_FILTER] - 0.5f) < 0.02f))) {
+    r = g = b = 1.f;  // Pitch or speed at the original value, filter neutral
   } else if (any && kLayout[layout][which] == P_LOOPSPEED && LoopStopped()) {
     // STOP: violeta fijo, sin respirar.
     r = 0.35f; g = 0.07f; b = 0.63f;
   } else if (any) {
     HsvToRgb(FamilyHue(mode, param[kLayout[layout][which]]), 1.f, 0.6f, &r, &g, &b);
-  } else if (frozen && LoopStopped()) {
-    // Freeze with the speed at STOP: steady violet, no breathing, to show that the loop is not advancing.
+  } else if (frozen && mode == MODE_DELAY && LoopStopped()) {
+    // Freeze with the speed at STOP (Delay page only): steady violet, no breathing, to show that the loop is not advancing.
     r = 0.35f; g = 0.07f; b = 0.63f;
-  } else if (frozen) {
-    // Freeze: breathes from violet to yellow. The rate follows the length of the
-    // fragments, between 0.3 and 4 s per cycle so it can be seen.
+  } else if (frozen && mode == MODE_DELAY) {
+    // Freeze, Delay page only: breathes from yellow to orange. The rate follows the
+    // length of the fragments, between 0.3 and 4 s per cycle so it can be seen.
     float period = tapedesigner::FragmentSeconds(param[P_FRAGMENTS], true);
     period = Clamp(period, 0.3f, 4.f);
     float t = 0.5f + 0.5f * sinf(6.2831853f * (now * 0.001f) / period);
-    r = (0.5f + 0.4f * t) * 0.7f;
-    g = (0.1f + 0.6f * t) * 0.7f;
-    b = (0.9f - 0.9f * t) * 0.7f;
+    HsvToRgb(0.16f - 0.10f * t, 1.f, 0.7f, &r, &g, &b);
   } else if (mode != MODE_DELAY) {
-    // Grains, Grains 2 and Tape at rest: the mode color, dim, to know
+    // Grains and Tape at rest (also with Freeze): the page color, dim, to know
     // which one is active.
     HsvToRgb(FamilyHue(mode, 0.5f), 1.f, 0.10f, &r, &g, &b);
   } else {

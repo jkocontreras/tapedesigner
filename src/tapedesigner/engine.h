@@ -52,7 +52,7 @@ constexpr float kCvFadeSeconds = 0.006f;  // frozen: crossfade of a CV jump
 constexpr float kPadOverlap = 3.f;  // frozen: fragments at once, at least
 constexpr float kOverlap = 2.f;     // otherwise: back to back, crossfaded
 constexpr int kPatternSteps = 16;
-constexpr int kNumAlgorithms = 9;
+constexpr int kNumAlgorithms = 3;
 constexpr int kMaxTriggers = 32;  // fragments from the keys, waiting to be born
 constexpr int kMaxHeld = 16;
 // How far Position reaches back on the tape, frozen or not (JKO, 2026-11-13:
@@ -67,11 +67,11 @@ struct Params {
   float time = 0.6f;      // first third micro, the rest tape delay
   float feedback = 0.4f;  // how long the repeats last
   float tape_sat = 0.3f;  // body and wear: healthy tape -> worn -> old record
+  float reverb = 0.f;     // the module's Reverb knob: 0 off
   float wet = 0.6f;       // dry against effect, equal power, 50/50 at 75 %
   float balance = 0.5f;   // echo <-> fragments
   // The fragments.
   float fragments = 0.4f;  // length zone, from micro to phrase
-  float intervals = 0.5f;  // intervals the fragments draw, none at noon
   float position = 0.5f;   // where on the tape they read, 0.5 with the echo
   // The knob alone, without the CV. Frozen, the knob drags the loop like a
   // hand on the tape and the CV jumps (2026-11-29). Negative: no CV apart.
@@ -90,10 +90,6 @@ struct Params {
   // many (accidents, 0 clean).
   float accidents = 0.f;
   float character = 0.f;  // the module: one character at a time, in zones
-  // The pad: the characters blend by how close (pad_x, pad_y) is to each
-  // one's point (kPadPoints), instead of the character pot's zones.
-  bool pad = false;
-  float pad_x = 0.5f, pad_y = 0.5f;
   // M / LR: false, both channels share each accident; true, each has its own:
   // the same fragment, worn differently on each track of the tape.
   bool stereo = false;
@@ -132,15 +128,8 @@ struct Params {
 enum Accident : uint8_t {
   kNone = 0,
   kReverse,
-  kDrift,
-  kSpeed,
-  kDropout,
   kJump,
-  kRepeat,
-  kLength,
-  kWow,  // the pitch undulates: slow wow, a fine flutter on top, a faint hiss
-  kDip,  // a soft drop in level, worn tape losing contact for a moment
-  kCut,  // an abrupt gap in the middle: creased tape, oxide gone
+  kWow,  // the pitch undulates: slow wow, a fine flutter on top
   kNumAccidents
 };
 
@@ -150,68 +139,19 @@ struct Algorithm {
   float weight[kNumAccidents];    // how likely each accident is
 };
 
-// The characters, ordered from clean to destroyed (the zones of Error).
-// Weights: -, rev, drift, speed, drop, jump, repeat, length, wow, dip, cut. On
-// their own they are subtle; Accidents brings the chaos. Until 2026-11-06 they were
-// Limpio, Gastada, Tartamudo, Tijera, Motor, Deriva, Espejo and Destruida.
+// The characters, the three the Character pot blends (2026-12-16, JKO): Clean in the
+// centre, Magnetic (wow and flutter, no dips) and Twisted (reversed fragments). The
+// octaves down and up are not accidents: see PickSemitones. Weights: -, reverse, jump, wow.
 constexpr Algorithm kAlgorithms[kNumAlgorithms] = {
-    {"Clean", 0.f, {0, 0, 0, 0, 0, 0, 0, 0}},
-    {"Magnetic", 0.50f, {0, 0, 0, 0, 0, 0, 0, 0, 0.8f, 0.2f}},
-    {"Falted", 0.18f, {0, 0, 0, 0, 0, 0, 1.f, 0.25f}},
-    {"Cutted", 0.15f, {0, 0, 0, 0, 0, 0.8f, 0, 0.3f}},
-    {"Mechanic", 0.15f, {0, 0, 0, 1.f, 0, 0, 0, 0}},
-    {"Elastic", 0.12f, {0, 0, 1.f, 0, 0, 0, 0, 0}},
-    {"Twisted", 0.30f, {0, 1.f, 0, 0, 0, 0.25f, 0, 0}},
-    // A destroyed tape, not a crazy granular: no reverse, no x2 or repeats.
-    // Abrupt gaps first, then jumps, a deep wow and soft dips.
-    {"Degraded", 0.45f, {0, 0, 0, 0, 0, 1.f, 0, 0, 0.8f, 0.4f, 1.5f}},
-    // DIGITAL (2026-11-13), a DAT or a CD rather than tape: the blend's share
-    // of it crushes the repeats (fewer bits, a lower sample rate, see Lofi),
-    // and its accidents are digital: skips (a repeat), stutters (the length,
-    // on the echo), mutes.
-    {"Digital", 0.25f, {0, 0, 0, 0, 0.6f, 0, 0.8f, 0.6f}},
+    {"Clean", 0.f, {0, 0, 0, 0}},
+    {"Magnetic", 0.50f, {0, 0, 0, 1.f}},
+    {"Twisted", 0.30f, {0, 1.f, 0.25f}},
 };
 constexpr int kClean = 0;
-constexpr int kDegraded = 7;
-constexpr int kDigital = 8;
+constexpr int kMagnetic = 1;
+constexpr int kTwisted = 2;
 
-/** Where each character sits on the pad, 0..1 from the top left:
-    six round the edges and two in the middle, Clean above and Degraded
-    below. The pad is kPadAspect times taller than wide. */
-struct PadPoint {
-  float x, y;
-};
-constexpr PadPoint kPadPoints[kNumAlgorithms] = {
-    {0.5f, 0.27f},   // Clean: not on the pad since 2026-11-13
-    {0.18f, 0.1f},   // Magnetic
-    {0.82f, 0.5f},   // Falted
-    {0.82f, 0.9f},   // Cutted
-    {0.18f, 0.5f},   // Mechanic
-    {0.18f, 0.9f},   // Elastic
-    {0.82f, 0.1f},   // Twisted
-    {0.5f, 0.73f},   // Degraded
-    {0.5f, 0.27f},   // Digital, on the middle axis, above Degraded
-};
-constexpr float kPadAspect = 1.4f;
 
-/** How much of each character a point of the pad holds, adding up to 1. Like
-    a Kaoss Pad: the closer, the more; right on a point it is that character
-    alone, and halfway between two it is half and half. */
-inline void PadMix(float x, float y, float* mix) {
-  // Clean is not on the pad (2026-11-13): Accidents at 0 is clean.
-  float total = 0.f;
-  mix[kClean] = 0.f;
-  for (int i = 1; i < kNumAlgorithms; i++) {
-    const float dx = x - kPadPoints[i].x;
-    const float dy = (y - kPadPoints[i].y) * kPadAspect;
-    const float d2 = dx * dx + dy * dy;
-    mix[i] = 1.f / (d2 * d2 + 1e-5f);
-    total += mix[i];
-  }
-  for (int i = 1; i < kNumAlgorithms; i++) mix[i] /= total;
-}
-
-constexpr float kDriftSemitones = 5.f;  // how far a drift can go, either way
 
 // Clock ratios for the tape part of Time, the same as Eco: /8 to x8.
 constexpr int kNumRatios = 11;
@@ -412,17 +352,14 @@ inline int FragmentDivision(float fragments) {
     while there are repeats and die away with them. */
 class Lofi {
  public:
-  void Init(float sample_rate, uint32_t seed) {
+  void Init(float sample_rate, uint32_t) {
     sample_rate_ = sample_rate;
-    random_.Seed(seed);
-    Set(0.f, 0.f, 0.f);
+    Set(0.f);
   }
 
-  /** Once per block. tape: the filters, the body of the tape (Tape). noise:
-      hiss and crackles (Degraded's share, since 2026-11-13; it was Tape's).
-      crush: fewer bits and a lower sample rate (Digital's share; it was
-      Tape's from 40 %). */
-  void Set(float tape, float noise, float crush) {
+  /** Once per block. tape: the filters, the body of the tape (Tape). Since
+      2026-12-16 the noise and the crush of Degraded and Digital are gone. */
+  void Set(float tape) {
     auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
     auto ramp = [](float x, float lo, float hi) {
       return x <= lo ? 0.f : (x >= hi ? 1.f : (x - lo) / (hi - lo));
@@ -438,54 +375,10 @@ class Lofi {
     hp = lerp(hp, 350.f, record);
     lp_coeff_ = 1.f - expf(-TWOPI_F * lp / sample_rate_);
     hp_coeff_ = hp > 0.f ? 1.f - expf(-TWOPI_F * hp / sample_rate_) : 0.f;
-
-    // Digital: 48 kHz and 16 bits down to 6 kHz and 6 bits.
-    const float rate = crush > 0.f ? 48000.f * powf(6000.f / 48000.f, crush)
-                                   : sample_rate_;
-    hold_increment_ = rate >= sample_rate_ ? 0.f : rate / sample_rate_;
-    const float bits = crush > 0.f ? lerp(16.f, 6.f, crush) : 0.f;
-    steps_ = bits > 0.f ? exp2f(bits - 1.f) : 0.f;
-
-    hiss_ = 0.004f * noise * noise;
-    crackle_rate_ = 12.f * noise / sample_rate_;  // up to 12 per second
   }
 
-  /** envelope: how much repeat is sounding, 0..1, gates hiss and crackles.
-      noise false on the feedback path, so noise never builds up there. */
-  void Process(float* l, float* r, float envelope, bool noise) {
+  void Process(float* l, float* r) {
     float x[2] = {*l, *r};
-
-    // Sample rate reduction: hold a sample until the slower clock ticks.
-    if (hold_increment_ > 0.f) {
-      hold_phase_ += hold_increment_;
-      if (hold_phase_ >= 1.f) {
-        hold_phase_ -= 1.f;
-        held_[0] = x[0];
-        held_[1] = x[1];
-      }
-      x[0] = held_[0];
-      x[1] = held_[1];
-    }
-    // Fewer bits.
-    if (steps_ > 0.f) {
-      for (auto& v : x) v = roundf(v * steps_) / steps_;
-    }
-    // Hiss and crackles, through the same narrow band as the music.
-    if (noise) {
-      const float gate = fminf(1.f, envelope * 8.f);
-      if (hiss_ > 0.f) {
-        x[0] += hiss_ * gate * random_.Bipolar();
-        x[1] += hiss_ * gate * random_.Bipolar();
-      }
-      if (crackle_rate_ > 0.f && random_.Uniform() < crackle_rate_) {
-        const float u = random_.Uniform();
-        crackle_ = (0.03f + 0.25f * u * u * u) * gate *
-                   (random_.Uniform() < 0.5f ? -1.f : 1.f);
-      }
-      x[0] += crackle_;
-      x[1] += crackle_ * 0.8f;
-      crackle_ *= 0.82f;  // a click of a fraction of a millisecond
-    }
     for (int c = 0; c < 2; c++) {
       if (hp_coeff_ > 0.f) {
         highpass_[c] += hp_coeff_ * (x[c] - highpass_[c]);
@@ -501,14 +394,83 @@ class Lofi {
 
  private:
   float sample_rate_ = kSampleRate;
-  Random random_;
   float lp_coeff_ = 1.f, hp_coeff_ = 0.f;
-  float hold_increment_ = 0.f, hold_phase_ = 0.f;
-  float held_[2] = {0.f, 0.f};
-  float steps_ = 0.f;
-  float hiss_ = 0.f, crackle_rate_ = 0.f, crackle_ = 0.f;
   float highpass_[2] = {0.f, 0.f};
   float lowpass_[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
+};
+
+constexpr int kReverbLength[4] = {1499, 1783, 2111, 2503};
+constexpr int kReverbDiffuse[4] = {142, 107, 379, 277};
+
+/** A small reverb (2026-12-16, JKO: a Reverb knob on the Tape page): four delay
+    lines of about 30 to 55 ms mixed by a Householder matrix (a feedback
+    delay network), two all-pass diffusers on each input and a low-pass in each
+    line that darkens the tail. amount 0 is off and costs nothing; up to 1 the
+    decay goes from 0.4 to 4 s and the reverb gets louder. The input is the
+    effect's output, before the filter, so the Filter also shapes the tail. */
+class Reverb {
+ public:
+  void Init(float sample_rate) {
+    sample_rate_ = sample_rate;
+    for (auto& line : line_) for (auto& v : line) v = 0.f;
+    for (auto& d : diffuse_) for (auto& v : d) v = 0.f;
+    for (int i = 0; i < 4; i++) { pos_[i] = 0; low_[i] = 0.f; }
+    for (int i = 0; i < 4; i++) dpos_[i] = 0;
+    Set(0.f);
+  }
+
+  /** Once per block. */
+  void Set(float amount) {
+    amount_ = amount;
+    if (amount <= 0.f) return;
+    const float rt60 = 0.4f + 3.6f * amount * amount;
+    for (int i = 0; i < 4; i++)
+      gain_[i] = powf(10.f, -3.f * static_cast<float>(kReverbLength[i]) / (rt60 * sample_rate_));
+    damp_ = 0.55f - 0.25f * amount;  // lower: darker; the tail is darker when short
+    mix_ = 2.1f * sqrtf(amount);  // at 1 the tail is about as loud as the dry sound
+  }
+
+  bool active() const { return amount_ > 0.f; }
+
+  void Process(float* l, float* r) {
+    const float in[2] = {*l, *r};
+    // Two all-pass diffusers per channel.
+    float x[2];
+    for (int c = 0; c < 2; c++) {
+      float v = in[c] * 0.5f;
+      for (int k = 0; k < 2; k++) {
+        const int d = c * 2 + k;
+        float& slot = diffuse_[d][dpos_[d]];
+        const float out = slot - 0.6f * v;
+        slot = v + 0.6f * out;
+        if (++dpos_[d] >= kReverbDiffuse[d]) dpos_[d] = 0;
+        v = out;
+      }
+      x[c] = v;
+    }
+    float y[4], sum = 0.f;
+    for (int i = 0; i < 4; i++) {
+      low_[i] += damp_ * (line_[i][pos_[i]] - low_[i]);
+      y[i] = low_[i] * gain_[i];
+      sum += y[i];
+    }
+    sum *= 0.5f;
+    for (int i = 0; i < 4; i++) {
+      line_[i][pos_[i]] = x[i & 1] + y[i] - sum;
+      if (++pos_[i] >= kReverbLength[i]) pos_[i] = 0;
+    }
+    *l += mix_ * 0.5f * (y[0] + y[2]);
+    *r += mix_ * 0.5f * (y[1] + y[3]);
+  }
+
+ private:
+  float sample_rate_ = kSampleRate;
+  float amount_ = 0.f, damp_ = 0.4f, mix_ = 0.f;
+  float gain_[4] = {0.f, 0.f, 0.f, 0.f};
+  float low_[4];
+  int pos_[4], dpos_[4];
+  float line_[4][2503];
+  float diffuse_[4][379];
 };
 
 class Engine {
@@ -529,21 +491,21 @@ class Engine {
     feedback_[0] = feedback_[1] = 0.f;
     dc_[0] = dc_[1] = 0.f;
     lofi_out_.Init(sample_rate_, 0x6c6f6669u);
+    reverb_.Init(sample_rate_);
     lofi_feedback_.Init(sample_rate_, 0x74617065u);
-    wet_envelope_ = 0.f;
     hit_ = body_ = 0.f;
 
     env_fast_ = env_slow_ = 0.f;
     refractory_ = 0;
 
     clock_period_ = 0.f;
+    hold_period_ = 0.f;
     since_clock_ = 0;
     clock_count_ = 0;
     clock_pending_ = false;
     grid_phase_ = 0.f;
 
     frozen_ = false;
-    algorithm_ = 0;
     for (int i = 0; i < kNumAlgorithms; i++) {
       mix_[i] = pattern_mix_[i] = i == kClean ? 1.f : 0.f;
     }
@@ -554,27 +516,22 @@ class Engine {
 
   void SetParams(const Params& params) {
     params_ = params;
-    if (params_.pad) {
-      // The pad blends the characters, like a Kaoss Pad.
-      PadMix(params_.pad_x, params_.pad_y, mix_);
-      int a = 0;
-      for (int i = 1; i < kNumAlgorithms; i++) {
-        if (mix_[i] > mix_[a]) a = i;
-      }
-      algorithm_ = a;
-    } else {
-      // The character pot (the module) picks one character in fixed zones, with a little
-      // hysteresis so a CV or a shaky pot does not flicker between two.
-      const float zone = params_.character * kNumAlgorithms;
-      if (fabsf(zone - (algorithm_ + 0.5f)) > 0.58f) {
-        int a = static_cast<int>(zone);
-        if (a < 0) a = 0;
-        if (a > kNumAlgorithms - 1) a = kNumAlgorithms - 1;
-        algorithm_ = a;
-      }
-      for (int i = 0; i < kNumAlgorithms; i++) {
-        mix_[i] = i == algorithm_ ? 1.f : 0.f;
-      }
+    // Character (2026-12-16, JKO): seven states from left to right: octave down +
+    // reverse, octave down + wow, wow, neutral, wow, octave up + wow, octave up +
+    // reverse. Between them everything fades. e is the distance to the nearest
+    // end, 0 to 0.5; each effect is a curve of e.
+    {
+      const float x = params_.character < 0.f ? 0.f : (params_.character > 1.f ? 1.f : params_.character);
+      const float e = x < 0.5f ? x : 1.f - x;
+      auto clamp01 = [](float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); };
+      rev_ = clamp01(1.f - 6.f * e);
+      const float oct = clamp01(2.f - 6.f * e);
+      oct_down_ = x < 0.5f ? oct : 0.f;
+      oct_up_ = x < 0.5f ? 0.f : oct;
+      wow_ = clamp01(fminf(6.f * e, 6.f * (0.5f - e)));
+      mix_[kMagnetic] = wow_;
+      mix_[kTwisted] = rev_;
+      mix_[kClean] = clamp01(1.f - wow_ - rev_);
     }
     Blend();
     // A new pattern once the blend has moved far enough from the one the
@@ -663,9 +620,17 @@ class Engine {
                float* out_r, size_t size) {
     UpdateFreeze();
 
+    // 2026-12-16 (JKO): when the clock stops, the delay keeps the last synced
+    // time (no jump to the free time, which sounded like a scratch). The pot
+    // releases it: moving Time more than 2 % goes back to the free time.
+    float period = clock_period_;
+    if (period <= 0.f && hold_period_ > 0.f) {
+      if (fabsf(params_.time - hold_time_) > 0.02f) hold_period_ = 0.f;
+      else period = hold_period_;
+    }
     int ratio_index;
     const float target_delay =
-        TimeSamples(params_.time, sample_rate_, clock_period_, &ratio_index);
+        TimeSamples(params_.time, sample_rate_, period, &ratio_index);
     ratio_index_ = ratio_index;
     const float max_delay = static_cast<float>(tape_.available()) - 64.f;
     float delay_target = target_delay;
@@ -679,11 +644,9 @@ class Engine {
     const float drive = 1.f + 2.5f * tape;
     // The pad is a general layer: Degraded brings the noise, Digital the
     // crush, more with Accidents.
-    const float more = params_.accidents;  // 0: none
-    const float noise = fminf(1.f, mix_[kDegraded] * more);
-    const float crush = fminf(1.f, mix_[kDigital] * more);
-    lofi_out_.Set(tape, noise, crush);
-    lofi_feedback_.Set(tape, 0.f, crush);
+    lofi_out_.Set(tape);
+    reverb_.Set(params_.reverb);
+    lofi_feedback_.Set(tape);
     const float dc = 1.f - expf(-TWOPI_F * 20.f / sample_rate_);
     const float ms = 0.001f * sample_rate_;
     // 2026-11-30 (JKO): with Tape Sat. at 0 the delay is steady, no wobble (it was
@@ -695,7 +658,6 @@ class Engine {
     const float wobble_inc = 0.8f / sample_rate_;
     const float flutter_inc = 6.3f / sample_rate_;
     const float wow_inc = 0.33f / sample_rate_;
-    const float envelope_release = expf(-1.f / (0.3f * sample_rate_));
     // Tape's saturation on the repeats: the hits are pushed into it, so they
     // break up at the attack and the tail stays clean. Low Tape, almost clean.
     const float sat_drive = 1.f + 3.f * tape;
@@ -749,7 +711,9 @@ class Engine {
       }
       if (clock_period_ > 0.f &&
           since_clock_ > static_cast<uint32_t>(clock_period_ * 2.5f) + 4800) {
-        clock_period_ = 0.f;  // the clock stopped, Time is free again
+        hold_period_ = clock_period_;  // the delay keeps this time (see Process)
+        hold_time_ = params_.time;
+        clock_period_ = 0.f;  // the clock stopped; fragments are free again
         clock_run_ = 0;
         last_interval_ = 0.f;
       }
@@ -808,6 +772,7 @@ class Engine {
 
       float wet[2] = {echo_gain * echo[0] + grain_gain * grains[0],
                       echo_gain * echo[1] + grain_gain * grains[1]};
+      if (reverb_.active()) reverb_.Process(&wet[0], &wet[1]);
       // The filter on the output of the effect (the dry input is not touched).
       for (int c = 0; c < 2; c++) {
         float y = wet[c];
@@ -826,11 +791,8 @@ class Engine {
       for (int c = 0; c < 2; c++) {
         wet[c] = daisysp::SoftClip(wet[c] * push) / sat_drive;
       }
-      // The tape character, on the repeats only. Hiss and crackles follow
-      // how much repeat is sounding.
-      wet_envelope_ = fmaxf(fmaxf(fabsf(wet[0]), fabsf(wet[1])),
-                            wet_envelope_ * envelope_release);
-      lofi_out_.Process(&wet[0], &wet[1], wet_envelope_, true);
+      // The tape body (filters), on the repeats only.
+      lofi_out_.Process(&wet[0], &wet[1]);
       {
         const float peak = fmaxf(fabsf(wet[0]), fabsf(wet[1]));
         const float target = peak > kLimitThreshold ? kLimitThreshold / peak : 1.f;
@@ -847,7 +809,7 @@ class Engine {
           feedback_[c] = echo[c];
         }
         // Each pass goes through the tape again: a copy of a copy.
-        lofi_feedback_.Process(&feedback_[0], &feedback_[1], 0.f, false);
+        lofi_feedback_.Process(&feedback_[0], &feedback_[1]);
         // A 20 Hz high-pass, always: the DC and rumble of an input never
         // build up in the loop.
         for (int c = 0; c < 2; c++) {
@@ -874,7 +836,6 @@ class Engine {
   float delay_seconds() const { return target_delay_ / sample_rate_; }
   int ratio_index() const { return ratio_index_; }
   /** The character that weighs the most in the blend. */
-  int algorithm() const { return algorithm_; }
   int active_fragments() const {
     int n = 0;
     for (const auto& f : fragment_) n += f.active;
@@ -963,7 +924,6 @@ class Engine {
     bool active;
     double position;   // on the tape, absolute
     float speed;       // tape samples per output sample, < 0 is reverse
-    float drift;       // speed factor per sample: a gradual pitch glide
     float phase;       // window, 0..1
     float increment;   // window advance per sample
     float attack, release;  // shares of the window spent fading in and out
@@ -972,7 +932,6 @@ class Engine {
     float gain_l, gain_r;
     // Wow: speed varies by this share, slowly, and a fifth of it fast.
     float wow, wow_phase, wow_inc, flutter_phase, flutter_inc;
-    float cut_from, cut_to;  // the gap, in window phase; equal is none
   };
 
   struct Step {
@@ -990,9 +949,7 @@ class Engine {
     double start;
     float speed;
     float length;
-    float drift;  // semitones the fragment glides by, over its length
     float wow;    // cents the pitch undulates by, either way; 0 is steady
-    float cut_at, cut_length;  // a gap, as shares of the fragment; 0 is none
   };
 
   static constexpr float kHalfPi = 1.57079632679f;
@@ -1599,24 +1556,13 @@ class Engine {
     return most > 0.0 ? e * e * most : 0.0;
   }
 
+  /** The octaves of the Character pot: down on the left, up on the right,
+      in up to 85 % of the fragments (what Intervals did at its ends). */
   float PickSemitones() {
-    // Intervals: none at noon, -12 to the left, +12, then +7, then +24 to the
-    // right.
-    const float v = params_.intervals;
-    float d = fabsf(v - 0.5f) * 2.f;
-    d = d < 0.04f ? 0.f : (d - 0.04f) / 0.96f;
-    if (d <= 0.f) return 0.f;
     const float u = random_.Uniform();
-    if (v < 0.5f) return u < d * 0.85f ? -12.f : 0.f;
-    const float w0 = fmaxf(0.1f, 1.f - d);
-    const float w12 = d;
-    const float w7 = fmaxf(0.f, (d - 0.4f) / 0.6f) * 0.7f;
-    const float w24 = fmaxf(0.f, (d - 0.7f) / 0.3f) * 0.6f;
-    float pick = u * (w0 + w12 + w7 + w24);
-    if ((pick -= w0) < 0.f) return 0.f;
-    if ((pick -= w12) < 0.f) return 12.f;
-    if ((pick -= w7) < 0.f) return 7.f;
-    return 24.f;
+    if (u < oct_down_ * 0.85f) return -12.f;
+    if (u < oct_up_ * 0.85f) return 12.f;
+    return 0.f;
   }
 
   /** Starts a fragment reading from start (absolute tape position). Returns
@@ -1653,9 +1599,7 @@ class Engine {
       const float magnitude = fmaxf(fabsf(loop_speed_), kGrainSpeedFloor);
       recipe.speed *= loop_speed_ < 0.f ? -magnitude : magnitude;
     }
-    recipe.drift = 0.f;
     recipe.wow = 0.f;
-    recipe.cut_at = recipe.cut_length = 0.f;
     recipe.start = start;
     const float gain = stop_share * level / overlap;  // Start evens it out by the window's shape
 
@@ -1690,23 +1634,11 @@ class Engine {
 
   /** What a step of the error pattern does to a fragment. track: 0, or 1
       for the right channel in S, so each repeats its own last fragment. */
-  void Wear(const Step& step, Recipe* fragment, float* level, int track) {
+  void Wear(const Step& step, Recipe* fragment, float*, int) {
     Recipe& recipe = *fragment;
-    float& gain = *level;
     switch (step.accident) {
       case kReverse:
         recipe.speed = -recipe.speed;
-        break;
-      case kDrift:
-        // A gradual glide up or down to a random interval, fixed with the
-        // step, like a tape motor speeding up or dragging.
-        recipe.drift = (step.value * 2.f - 1.f) * kDriftSemitones * AccidentDepth();
-        break;
-      case kSpeed:
-        recipe.speed *= exp2f((step.value < 0.5f ? 1.f : -1.f) * AccidentDepth());
-        break;
-      case kDropout:
-        gain *= 1.f - AccidentDepth() * (step.value < 0.6f ? 1.f : 0.8f);
         break;
       case kJump: {
         double span = fmin(tape_.available() - 256.0,
@@ -1715,30 +1647,13 @@ class Engine {
         if (span > 0.0) recipe.start = tape_.head() - 128.0 - step.value * span;
         break;
       }
-      case kRepeat:
-        if (has_last_[track]) recipe = last_[track];
-        break;
-      case kLength:
-        recipe.length *= powf(step.value < 0.5f ? 0.3f : 2.5f, AccidentDepth());
-        break;
       case kWow:
-        // Gentle on its own, about 20 cents; Accidents takes it up to 50. Twice as
-        // deep in Degraded, so in between as deep as its share of the wow.
-        recipe.wow = 48.f * AccidentDepth() * (0.6f + 0.4f * step.value) *
-                     (1.f + deep_wow_);
-        break;
-      case kCut:
-        recipe.cut_at = 0.1f + 0.6f * random_.Uniform();
-        recipe.cut_length = (0.08f + 0.25f * step.value) * AccidentDepth();
-        break;
-      case kDip:
-        gain *= 1.f - AccidentDepth() * (0.65f - 0.35f * step.value);
+        // Gentle, about 20 to 30 cents with Intensity fixed at the middle.
+        recipe.wow = 48.f * AccidentDepth() * (0.6f + 0.4f * step.value);
         break;
       default:
         break;
     }
-    last_[track] = recipe;
-    has_last_[track] = true;
   }
 
   /** side: -1 both channels, at a random place in the stereo field; 0 or 1,
@@ -1747,8 +1662,7 @@ class Engine {
              int side, float pan = 0.f) {
     // Keep the whole read inside recorded tape: no time travel past the
     // record head (Beads' "light cones").
-    const float end_speed =
-        fabsf(recipe.speed) * exp2f(recipe.drift / 12.f);
+    const float end_speed = fabsf(recipe.speed);
     const float wow = recipe.wow * 0.000578f;  // cents to a share of speed
     const float travel = fmaxf(fabsf(recipe.speed), end_speed) *
                          recipe.length * (1.f + 1.2f * wow);
@@ -1776,7 +1690,6 @@ class Engine {
     f->active = true;
     f->speed = recipe.speed;
     f->position = recipe.speed < 0.f ? start + travel : start;
-    f->drift = exp2f(recipe.drift / 12.f / fmaxf(recipe.length, 16.f));
     f->phase = 0.f;
     f->increment = 1.f / fmaxf(recipe.length, 16.f);
     // Short fragments, percussive: in in a millisecond and a half, then a long
@@ -1805,8 +1718,6 @@ class Engine {
     // The wow lasts at least about a cycle and a half in the fragment, so
     // short fragments waver faster: 0.7 to 6 Hz. The flutter, 10 to 14 Hz.
     f->wow = wow;
-    f->cut_from = recipe.cut_at;
-    f->cut_to = recipe.cut_at + recipe.cut_length;
     const float seconds = recipe.length / sample_rate_;
     f->wow_inc = fminf(6.f, fmaxf(0.7f, 1.5f / fmaxf(seconds, 0.01f))) / sample_rate_;
     f->flutter_inc = (10.f + 4.f * random_.Uniform()) / sample_rate_;
@@ -1869,12 +1780,6 @@ class Engine {
     } else if (1.f - f.phase < f.release) {
       window *= FadeShape((1.f - f.phase) / f.release);
     }
-    if (f.cut_to > f.cut_from) {
-      // The gap opens and closes in 2 ms: abrupt, but without a click.
-      const float ramp = 96.f * f.increment;  // 2 ms
-      const float into = fminf(f.phase - f.cut_from, f.cut_to - f.phase);
-      if (into > 0.f) window *= into < ramp ? 1.f - into / ramp : 0.f;
-    }
     return window;
   }
 
@@ -1903,7 +1808,6 @@ class Engine {
         speed *= 1.f + f.wow * (Wave(f.wow_phase) + 0.2f * Wave(f.flutter_phase));
       }
       f.position += speed;
-      f.speed *= f.drift;  // 1 unless the fragment drifts
       f.phase += f.increment;
       if (f.phase >= 1.f) f.active = false;
     }
@@ -1917,7 +1821,6 @@ class Engine {
   void Blend() {
     density_ = 0.f;
     for (int k = 0; k < kNumAccidents; k++) accident_[k] = 0.f;
-    float wow = 0.f, deep = 0.f;
     for (int i = 0; i < kNumAlgorithms; i++) {
       const Algorithm& a = kAlgorithms[i];
       if (mix_[i] <= 0.f || a.density <= 0.f) continue;
@@ -1929,11 +1832,7 @@ class Engine {
       for (int k = 1; k < kNumAccidents; k++) {
         accident_[k] += share * a.weight[k] / total;
       }
-      const float w = share * a.weight[kWow] / total;
-      wow += w;
-      if (i == kDegraded) deep += w;
     }
-    deep_wow_ = wow > 0.f ? deep / wow : 0.f;
   }
 
   Step NewStep() {
@@ -1976,9 +1875,12 @@ class Engine {
     // 2026-11-30 (JKO): how often is subtle and hardly depends on Intensity
     // (6 % to 12 % of the steps plus a quarter of the character's own density,
     // never over 20 %); at 0 all is clean. Intensity is mostly depth: AccidentDepth.
+    // 2026-12-16: the accidents fade in with the Character curves (wow and
+    // reverse add up to 1 or less), so the neutral centre is clean and there are no jumps.
     const float on = amount < 0.05f ? amount / 0.05f : 1.f;
     const float share = 0.06f + 0.06f * amount + 0.25f * density_;
-    return on * (share < 0.2f ? share : 0.2f);
+    const float fade = wow_ + rev_ < 1.f ? wow_ + rev_ : 1.f;
+    return on * fade * (share < 0.2f ? share : 0.2f);
   }
 
   void GeneratePattern(float) {
@@ -2011,47 +1913,24 @@ class Engine {
     double offset;   // where it reads, from where the echo would
     double moved;    // how far its own speed has taken it so far
     float speed;     // tape samples per sample: -1 reverse, 2, 0.5
-    float ratio;     // drift: the speed it glides to by the end of the pass
-    float gain;      // dip and dropout
-    float cut_from, cut_to;  // the gap, as shares of the pass
-    float stutter;   // length: it repeats its first this many samples
     float wow, wow_rate;     // depth in samples, cycles per sample
   };
 
   bool EchoMoves(const EchoWear& e) const {
-    return e.type == kReverse || e.type == kSpeed || e.type == kDrift ||
-           e.type == kJump || e.type == kRepeat || e.type == kLength ||
-           e.type == kWow;
+    return e.type == kReverse || e.type == kJump || e.type == kWow;
   }
 
   void SetWear(EchoWear* wear, const Step& step) {
     EchoWear& e = *wear;
     e = EchoWear{};
     e.type = step.accident;
-    e.speed = e.ratio = 1.f;
-    e.gain = 1.f;
+    e.speed = 1.f;
     const float len = echo_len_;
     switch (step.accident) {
       case kReverse:
         e.speed = -1.f;
         // Backwards from the newest tape at the start of the pass.
         e.offset = frozen_ ? len : delay_ - 64.f;
-        break;
-      case kSpeed:
-        e.speed = exp2f((step.value < 0.5f ? 1.f : -1.f) * AccidentDepth());
-        // Faster than the tape is written: start far enough back that it
-        // never reads past the record head (grouped micro passes).
-        if (e.speed > 1.f && !frozen_) e.offset = fminf(0.f, delay_ - len) - 64.f;
-        break;
-      case kDrift:
-        e.ratio = exp2f((step.value * 2.f - 1.f) * kDriftSemitones * AccidentDepth() / 12.f);
-        if (e.ratio > 1.f && !frozen_) e.offset = fminf(0.f, delay_ - len) - 64.f;
-        break;
-      case kDropout:
-        e.gain = 1.f - AccidentDepth() * (step.value < 0.6f ? 1.f : 0.8f);
-        break;
-      case kDip:
-        e.gain = 1.f - AccidentDepth() * (0.65f - 0.35f * step.value);
         break;
       case kJump: {
         double span = fmin(4.0 * AccidentDepth() * sample_rate_,
@@ -2061,25 +1940,15 @@ class Engine {
         else e.type = kNone;
         break;
       }
-      case kRepeat:
-        e.offset = -len;  // the repetition before, again
-        break;
-      case kLength:
-        e.stutter = len * (1.f - AccidentDepth() * (step.value < 0.5f ? 0.7f : 0.5f));
-        break;
       case kWow: {
         const float cents = 48.f * AccidentDepth() *
-                            (0.6f + 0.4f * step.value) * (1.f + deep_wow_);
+                            (0.6f + 0.4f * step.value);
         const float seconds = len / sample_rate_;
         const float hz = fminf(6.f, fmaxf(0.7f, 1.5f / seconds));
         e.wow_rate = hz / sample_rate_;
         e.wow = cents * 0.000578f * sample_rate_ / (6.2831853f * hz);
         break;
       }
-      case kCut:
-        e.cut_from = 0.1f + 0.6f * random_.Uniform();
-        e.cut_to = e.cut_from + (0.08f + 0.25f * step.value) * AccidentDepth();
-        break;
       default:
         e.type = kNone;
         break;
@@ -2147,25 +2016,9 @@ class Engine {
       if (e.type == kNone) continue;
       // Where both channels share one, the right one follows the left.
       if (c == 1 && !params_.stereo) e.moved = wear_[0].moved;
-      float gain = 1.f - (1.f - e.gain) * w;
-      if (e.cut_to > e.cut_from) {
-        const float share = p / len;
-        const float ramp = 0.0005f * sample_rate_ / len;
-        const float into = fminf(share - e.cut_from, e.cut_to - share);
-        if (into > 0.f) gain *= into < ramp ? 1.f - into / ramp : 0.f;
-      }
       if (EchoMoves(e)) {
-        float speed = e.speed;
-        if (e.type == kDrift) speed = 1.f + (e.ratio - 1.f) * p / len;
-        if (c == 0 || params_.stereo) e.moved += speed - 1.f;
+        if (c == 0 || params_.stereo) e.moved += e.speed - 1.f;
         double off = e.offset + e.moved;
-        float stutter_gain = 1.f;
-        if (e.type == kLength && e.stutter > 1.f) {
-          const float q = fmodf(p, e.stutter);
-          off = q - p;
-          const float r = fmaxf(1.f, fminf(0.0015f * sample_rate_, 0.25f * e.stutter));
-          stutter_gain = fmaxf(0.f, fminf(1.f, fminf(q / r, (e.stutter - q) / r)));
-        }
         if (e.type == kWow) {
           off += e.wow * sinf(6.2831853f * e.wow_rate * p);
         }
@@ -2176,10 +2029,9 @@ class Engine {
           at = loop_start_ + rel;
         }
         if (at > newest) at = newest;
-        const float a = tape_.Read(c, at) * stutter_gain;
+        const float a = tape_.Read(c, at);
         echo[c] = echo[c] * (1.f - w) + a * w;
       }
-      echo[c] *= gain;
     }
   }
 
@@ -2213,15 +2065,13 @@ class Engine {
   int clock_run_ = 0;         // consecutive pulses with a steady interval, to lock a clock
   float last_interval_ = 0.f;
   int euclid_step_ = 0;       // with a clock: which of the 16 slots of the pattern is next
-  Recipe last_[2] = {};  // the last fragment of each track, for repeats
-  bool has_last_[2] = {false, false};
 
   float wobble_phase_ = 0.f, flutter_phase_ = 0.f;
   float feedback_[2] = {0.f, 0.f};
   float dc_[2] = {0.f, 0.f};  // the feedback's DC filter
   float wow_phase_ = 0.f;
   Lofi lofi_out_, lofi_feedback_;
-  float wet_envelope_ = 0.f;
+  Reverb reverb_;
   float hit_ = 0.f, body_ = 0.f;  // fast and slow envelopes of the repeats
 
   float env_fast_ = 0.f, env_slow_ = 0.f;
@@ -2229,6 +2079,8 @@ class Engine {
   uint32_t attacks_ = 0;
 
   float clock_period_ = 0.f;
+  float hold_period_ = 0.f;  // last clock period, held by the delay after a stop
+  float hold_time_ = 0.f;    // Time when it was held
   uint32_t since_clock_ = 0;
   uint32_t clock_count_ = 0;
   bool clock_pending_ = false;
@@ -2254,12 +2106,11 @@ class Engine {
   float note_level_ = 0.f;   // the envelope of the held keys
   float drag_gain_ = 1.f;    // frozen: the loop ducks while it is dragged
 
-  int algorithm_ = 0;
   float mix_[kNumAlgorithms] = {};          // the blend of the characters
   float pattern_mix_[kNumAlgorithms] = {};  // the blend the pattern was made with
   float density_ = 0.f;                     // of the blend
   float accident_[kNumAccidents] = {};      // of the blend
-  float deep_wow_ = 0.f;  // share of the wow that comes from Degraded
+  float rev_ = 0.f, oct_down_ = 0.f, oct_up_ = 0.f, wow_ = 0.f;  // the Character curves
   int step_ = 0;
   Step pattern_[kPatternSteps] = {};
   Step echo_pattern_[kPatternSteps] = {};  // the echo's own, one step a pass
