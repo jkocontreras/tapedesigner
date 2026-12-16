@@ -6,7 +6,7 @@ Versión en español más abajo.
 
 ## What it does
 
-The module outputs 100 % effect. A tape that is always recording feeds a delay and a grain engine; Freeze holds the last seconds of tape, and a loop can be recorded by hand. It has four modes (Delay, Grains, Grains 2, Tape) on four pots, three CV input modes (clock, gate + place, gate + pitch), nine "accident" characters, a filter on the output and a loop memory saved to flash.
+The module outputs 100 % effect. A tape that is always recording feeds a delay and a grain engine; Freeze holds the last seconds of tape, and a loop can be recorded by hand. It has three pages (Delay, Grains, Tape) on four pots, three CV input modes (clock, gate + place, gate + pitch), a Character pot with seven blended states (octaves, wow, reverse), a reverb, a filter on the output and a loop memory saved to flash.
 
 ## Files
 
@@ -43,7 +43,7 @@ Delay de cinta granular para el módulo Eurorack [Carciofo](https://github.com/w
 
 ## Qué hace
 
-El módulo sale 100 % efecto. Una cinta que siempre graba alimenta un delay y un motor de granos; Freeze retiene los últimos segundos de cinta y se puede grabar un loop a mano. Tiene cuatro modos (Delay, Granos, Granos 2, Cinta) repartidos en cuatro potes, tres modos de entradas de CV (clock, gate + lugar, gate + pitch), nueve caracteres de accidentes, un filtro a la salida y una memoria del loop guardada en la flash.
+El módulo sale 100 % efecto. Una cinta que siempre graba alimenta un delay y un motor de granos; Freeze retiene los últimos segundos de cinta y se puede grabar un loop a mano. Tiene tres páginas (Delay, Granos, Cinta) en cuatro potes, tres modos de entradas de CV (clock, gate + lugar, gate + pitch), un pote de Carácter con siete estados que se funden (octavas, wow, reversa), un reverb, un filtro a la salida y una memoria del loop guardada en la flash.
 
 ## Archivos
 
